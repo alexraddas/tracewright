@@ -296,14 +296,31 @@ pub fn copper_components(items: &[Item], plane_layers: &[(usize, NetId)], plane_
         for (pi, &(pl, pnet)) in plane_layers.iter().enumerate() {
             if it.net == pnet && it.layers & (1u64 << pl) != 0 {
                 let polys = plane_polys.get(pi).map(|v| v.as_slice()).unwrap_or(&[]);
-                let c = it.shape.bbox().center();
-                if polys.is_empty() || polys.iter().any(|p| p.contains(c)) {
+                if polys.is_empty() || polys.iter().any(|p| touches_fill(&it.shape, p)) {
                     dsu.union(copper[k], items.len() + pi);
                 }
             }
         }
     }
     dsu
+}
+
+/// Whether a copper shape is joined to a zone fill: its centre lies in the fill (vias, solid
+/// pads), or its edge touches the fill (thermal-relief pads, whose centre sits in the relief gap
+/// and which the fill reaches only through its spokes).
+fn touches_fill(shape: &Shape, fill: &crate::geom::Polygon) -> bool {
+    const TOL: f64 = 1e-3;
+    if fill.contains(shape.bbox().center()) {
+        return true;
+    }
+    let bb = shape.bbox().expand(TOL);
+    if !fill.bbox().intersects(&bb) {
+        return false;
+    }
+    fill.edges().any(|(a, b)| {
+        let eb = BBox { min: P2 { x: a.x.min(b.x), y: a.y.min(b.y) }, max: P2 { x: a.x.max(b.x), y: a.y.max(b.y) } };
+        eb.intersects(&bb) && shape.seg_dist(a, b) <= TOL
+    })
 }
 
 /// Per net: number of pad groups that are still disconnected (0 = fully connected).

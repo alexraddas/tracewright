@@ -1,0 +1,17 @@
+{
+  "auto_escape": true,
+  "escape_radius": 1.0,
+  "escape_via_in_pad": false,
+  "remove_dangling": true,
+  "remove_unused_existing": true,
+  "direct_fanout": true,
+  "fanout_max_length": 2.0,
+  "layer_prefs": [
+    { "netclass": "Clock", "reference_plane": "GND", "penalty": 4.0 }
+  ],
+  "topology": [
+    { "nets": "/SYNC_CLK", "topology": "daisy_chain", "root": "U1.12" },
+    { "netclass": "Clock", "topology": "tree", "max_stub": 5.0 }
+  ],
+  "seed": 0
+}

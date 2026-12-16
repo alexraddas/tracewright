@@ -36,6 +36,10 @@ path = "src/main.rs"
 name = "tracewright-cli"
 path = "src/bin/cli.rs"
 
+[lints.rust]
+# `tw_shim` marks offline builds without real serde (see src/scenarios.rs).
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(tw_shim)"] }
+
 [profile.dev]
 opt-level = 1
 
