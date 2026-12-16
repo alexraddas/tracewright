@@ -294,12 +294,14 @@ fn main() -> Result<()> {
             // because the dump was made with --strip.
             let open = tracewright::report::disconnected_unrouted_nets(&b, &s, &res.segs, &res.vias);
             if !open.is_empty() {
-                let list: Vec<String> = open.iter().take(10).map(|(n, g)| format!("{n} ({g} pad groups)")).collect();
+                let list: Vec<String> = open.iter().take(10).map(|(n, g, _)| format!("{n} ({g} pad groups)")).collect();
+                let bare = open.iter().filter(|o| o.2).count();
                 eprintln!(
-                    "warning: {} net(s) left out of routing are not connected: {}{} (was the board dumped with --strip? stripping removes their copper)",
+                    "warning: {} net(s) left out of routing are not connected: {}{}{}",
                     open.len(),
                     list.join(", "),
-                    if open.len() > 10 { ", ..." } else { "" }
+                    if open.len() > 10 { ", ..." } else { "" },
+                    if bare > 0 { format!(" ({bare} of them have no tracks or vias at all: was the board dumped with --strip? stripping removes their copper)") } else { String::new() }
                 );
             }
             if let Some(prev) = prev {

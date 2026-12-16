@@ -763,5 +763,41 @@ fn skipped_nets_without_copper_are_reported() {
     assert!(r.incomplete_nets.is_empty(), "skipped nets are not routing failures");
     let after = crate::router::board_after(&b, &r);
     let open = crate::report::disconnected_unrouted_nets(&after, &s, &r.segs, &r.vias);
-    assert_eq!(open, vec![("GND".to_string(), 2)]);
+    assert_eq!(open, vec![("GND".to_string(), 2, true)], "GND has no copper; +5V is joined by its track");
+}
+
+#[test]
+fn skipped_plane_nets_joined_through_their_zones_are_connected() {
+    // PR #7 retest: plane nets skipped, pads fanned out to the planes with pre-placed vias, and
+    // the inner layers NOT marked as planes in the settings. The zones join the pads.
+    let mut k = Kit::new(20.0, 12.0, &["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"]);
+    let a = k.net("A");
+    let g = k.net("GND");
+    k.smd("A1", a, 2.0, 2.0, 1.0, 1.0, F);
+    k.smd("A2", a, 18.0, 2.0, 1.0, 1.0, F);
+    for (i, x) in [3.0, 10.0, 17.0].iter().enumerate() {
+        k.smd(&format!("G{i}"), g, *x, 8.0, 1.0, 1.0, F);
+        k.track(&format!("gs{i}"), g, F, (*x, 8.0), (*x, 9.5), 0.25);
+        k.via(&format!("gv{i}"), g, (*x, 9.5), 0.6, 0.3);
+    }
+    k.smd("G3", g, 10.0, 4.0, 1.0, 1.0, F); // no fanout yet: really unconnected
+    k.plane(g, 1);
+    let b = k.finish();
+    let mut s = settings_for(&b);
+    s.skip_nets = vec!["GND".into()];
+    for l in &mut s.layers {
+        l.plane_net = None;
+        l.routable = true;
+    }
+    let r = route(&b, &s);
+    let after = crate::router::board_after(&b, &r);
+    let open = crate::report::disconnected_unrouted_nets(&after, &s, &r.segs, &r.vias);
+    assert_eq!(open, vec![("GND".to_string(), 2, false)], "three pads joined by the plane + one bare pad; GND has copper, so no --strip hint");
+    // With the fourth pad fanned out too, nothing is reported.
+    let mut b2 = b.clone();
+    b2.tracks.push(crate::board::Track { id: "gs3".into(), net: g, layer: F, a: P2::new(10.0, 4.0), b: P2::new(11.5, 4.0), width: 0.25 });
+    b2.vias.push(crate::board::Via { id: "gv3".into(), net: g, pos: P2::new(11.5, 4.0), diameter: 0.6, drill: 0.3, from_layer: 0, to_layer: 3 });
+    let r2 = route(&b2, &s);
+    let after2 = crate::router::board_after(&b2, &r2);
+    assert!(crate::report::disconnected_unrouted_nets(&after2, &s, &r2.segs, &r2.vias).is_empty());
 }

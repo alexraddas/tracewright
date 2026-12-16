@@ -384,15 +384,32 @@ pub fn diff_results(a: &RouteResult, b: &RouteResult) -> String {
 }
 
 /// Nets left out of routing (`skip_nets` / `only_nets`) whose pads the board's copper does not
-/// join, with the number of separate pad groups. `board` is the board as it will be after
-/// applying. Such nets were not routed by request, but if their copper was stripped they end up
-/// with nothing, which the routing totals would not show.
-pub fn disconnected_unrouted_nets(board: &Board, settings: &Settings, segs: &[Seg], vias: &[ViaOut]) -> Vec<(String, usize)> {
-    let planes: Vec<(usize, NetId)> = settings.layers.iter().enumerate().filter_map(|(l, c)| c.plane_net.as_ref().and_then(|n| board.net_by_name(n)).map(|n| (l, n))).collect();
-    let mut v: Vec<(String, usize)> = crate::drc::unconnected_per_net(board, settings, segs, vias, &planes)
+/// join, with the number of separate pad groups and whether the net has no track or via at all
+/// (as after a stripped dump). `board` is the board as it will be after applying. Filled zones
+/// of a net connect everything of that net that lands in them, plane layer or not, so pads joined
+/// only through a plane count as connected.
+pub fn disconnected_unrouted_nets(board: &Board, settings: &Settings, segs: &[Seg], vias: &[ViaOut]) -> Vec<(String, usize, bool)> {
+    let mut zl: Vec<(usize, NetId)> = board.zones.iter().filter(|z| z.net != 0).flat_map(|z| z.layers.iter().map(move |&l| (l, z.net))).collect();
+    zl.extend(settings.layers.iter().enumerate().filter_map(|(l, c)| c.plane_net.as_ref().and_then(|n| board.net_by_name(n)).map(|n| (l, n))));
+    zl.sort_unstable();
+    zl.dedup();
+    let polys = crate::drc::plane_polys(board, &zl);
+    let items = crate::drc::collect_items(board, settings, segs, vias, true);
+    let mut dsu = crate::drc::copper_components(&items, &zl, &polys);
+    let mut roots: HashMap<NetId, Vec<usize>> = HashMap::new();
+    for (i, it) in items.iter().enumerate() {
+        if it.kind == crate::drc::ItemKind::Pad && it.net != 0 && !settings.net_selected(board.net_name(it.net)) {
+            roots.entry(it.net).or_default().push(dsu.find(i));
+        }
+    }
+    let mut v: Vec<(String, usize, bool)> = roots
         .into_iter()
-        .filter(|&(n, c)| c > 0 && !settings.net_selected(board.net_name(n)))
-        .map(|(n, c)| (board.net_name(n).to_string(), c + 1))
+        .filter_map(|(n, mut r)| {
+            r.sort_unstable();
+            r.dedup();
+            let bare = !board.tracks.iter().any(|t| t.net == n) && !board.vias.iter().any(|x| x.net == n);
+            (r.len() > 1).then(|| (board.net_name(n).to_string(), r.len(), bare))
+        })
         .collect();
     v.sort();
     v
