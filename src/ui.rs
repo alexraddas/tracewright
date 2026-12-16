@@ -422,12 +422,20 @@ impl App {
                 });
                 ui.checkbox(&mut s.snap_to_pad_center, "End tracks at pad centres");
                 ui.checkbox(&mut s.allow_via_in_pad, "Allow vias in pads");
+                ui.checkbox(&mut s.auto_escape, "Automatic pad escape")
+                    .on_hover_text("When a pad cannot be reached, retry its net with escape vias next to the pad, ripping up nearby nets so the escape gets priority. Only escape vias the routes use are added.");
+                ui.add_enabled(s.auto_escape, egui::Checkbox::new(&mut s.escape_via_in_pad, "Escape vias may sit inside the blocked pad"))
+                    .on_hover_text("Via-in-pad only for pads the router cannot otherwise leave.");
+                ui.checkbox(&mut s.direct_fanout, "Direct plane fanout")
+                    .on_hover_text("Fan plane-net pads out with a short stub and a via each (no maze search). Pads without room fall back to the search.");
             });
             egui::CollapsingHeader::new(RichText::new("Nets").strong()).default_open(false).show(ui, |ui| {
                 ui.checkbox(&mut s.keep_existing, "Keep existing tracks and complete the rest");
                 ui.add_enabled(s.keep_existing && s.min_neck_width > 0.0, egui::Checkbox::new(&mut s.force_reroute, "Force re-route nets with tracks below the minimum neck-down"))
                     .on_hover_text("Rips up the existing tracks and vias of every net that has a track narrower than the minimum neck-down, and routes those nets again. Applying deletes their old copper in the same undo step.")
                     .on_disabled_hover_text("Needs \"Keep existing tracks\" and a minimum neck-down above 0.");
+                ui.add_enabled(s.keep_existing, egui::Checkbox::new(&mut s.remove_unused_existing, "Delete unused existing vias and dangling tracks"))
+                    .on_hover_text("After routing, existing vias that connect only one layer (e.g. hand-placed escape vias the routes did not need) and existing tracks that dead-end are deleted in the same undo step.");
                 ui.label("Skip nets (globs, comma separated)");
                 ui.text_edit_singleline(&mut self.skip_text);
                 ui.label("Only route nets (empty = all)");
@@ -452,6 +460,9 @@ impl App {
                     ui.end_row();
                     ui.label("History weight");
                     ui.add(egui::DragValue::new(&mut s.hist_fac).speed(0.01).range(0.0..=5.0));
+                    ui.end_row();
+                    ui.label("Seed").on_hover_text("0 = canonical net order. Other values try alternative solutions; the same seed always gives the same result.");
+                    ui.add(egui::DragValue::new(&mut s.seed));
                     ui.end_row();
                 });
             });

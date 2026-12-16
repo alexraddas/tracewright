@@ -16,7 +16,7 @@ use crate::drc::{Index, Item, ItemKind, Seg, ViaOut, collect_items, copper_compo
 use crate::geom::{P2, Shape};
 use crate::grid::{FREE, SAFETY, StaticMaps, pad_terminal_nodes};
 use crate::search::{Backend, INF, MAX_CELL_COST, SearchJob};
-use crate::settings::{CornerStyle, LayerDir, Settings};
+use crate::settings::{CornerStyle, LayerDir, Settings, Topology};
 use anyhow::Result;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -62,6 +62,21 @@ pub struct Stats {
     /// Total grid nodes searched (sum of job window sizes x relax rounds).
     #[serde(default)]
     pub nodes_searched: u64,
+    /// Plane-net pads fanned out with a direct stub + via (no maze search).
+    #[serde(default)]
+    pub direct_fanouts: usize,
+    /// Escape vias in the final routes (placed by the automatic pad-escape pass).
+    #[serde(default)]
+    pub escape_vias: usize,
+    /// Connections recovered by the automatic pad-escape pass.
+    #[serde(default)]
+    pub escaped_connections: usize,
+    /// Routed segments/vias removed because they dead-ended.
+    #[serde(default)]
+    pub pruned_new: usize,
+    /// Existing tracks/vias removed as unused (`remove_unused_existing`).
+    #[serde(default)]
+    pub pruned_existing: usize,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -80,10 +95,22 @@ pub struct RouteResult {
     /// Nets whose existing copper was ripped up and re-routed (`force_reroute`).
     #[serde(default)]
     pub rerouted_nets: Vec<String>,
-    /// KiCad ids of the existing tracks/vias of `rerouted_nets`, to delete when applying.
+    /// KiCad ids of existing tracks/vias to delete when applying: the old copper of
+    /// `rerouted_nets`, and existing copper left unused (`remove_unused_existing`).
     #[serde(default)]
     pub removed_ids: Vec<String>,
     pub log: Vec<String>,
+    /// Per-net summary of the final copper (length, vias, longest branch and stub).
+    #[serde(default)]
+    pub net_reports: Vec<crate::report::NetReport>,
+    /// Fingerprint of the board + settings this result was routed from.
+    #[serde(default)]
+    pub input_hash: String,
+    /// Fingerprint of the output geometry (equal fingerprints = identical routes).
+    #[serde(default)]
+    pub output_hash: String,
+    #[serde(default)]
+    pub seed: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -171,7 +198,26 @@ struct Task {
     offboard: usize,
     failed: usize,
     committed: bool,
+    /// Direct plane fanout: routed once before negotiation and never ripped up.
+    fixed: bool,
+    /// Per-layer track cost multipliers (layer preferences).
+    layer_fac: Vec<f32>,
+    /// Via sites (sorted plane indices) where this net may place a discounted escape via,
+    /// including inside its own pads when `escape_via_in_pad` is on.
+    escape_vias: Vec<u32>,
+    topology: Topology,
+    /// Group to start from (topology root pad), if given.
+    root_group: Option<usize>,
+    max_stub: f64,
+    /// Star / daisy chain: links are routed one per batch (`stage`), each avoiding the net's own
+    /// earlier links (`partial`) so they never merge into a tree.
+    stage: usize,
+    partial: NetRoute,
+    partial_failed: usize,
 }
+
+/// Cost multiplier for crossing or touching a star/daisy net's own earlier links.
+const OWN_LINK_PENALTY: f64 = 8.0;
 
 struct Occ {
     count: Vec<Vec<u16>>,
@@ -304,6 +350,8 @@ impl<'a> Router<'a> {
         nets.sort_unstable();
         let tight = settings.tight_pads(board);
         let margin_cells = ((settings.window_margin / g.pitch).ceil() as usize).max(4);
+        let mut pref_log: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+        let mut topo_log: std::collections::BTreeMap<String, Vec<String>> = Default::default();
         for net in nets {
             let name = board.net_name(net);
             if !settings.net_selected(name) {
@@ -320,6 +368,8 @@ impl<'a> Router<'a> {
             let mut offboard = 0usize;
             let mut neck: Vec<(u32, u8)> = Vec::new();
             let ladder = self.maps.neck_ladder[class].clone();
+            let topo = settings.topology_for(board, net).cloned();
+            let center = topo.as_ref().is_some_and(|r| r.center_entry);
             for root in roots {
                 if plane.is_some() && plane_root.get(&net).is_some_and(|&pr| dsu.find(pr) == root) {
                     continue; // already on the plane
@@ -372,6 +422,28 @@ impl<'a> Router<'a> {
                                     nodes.push(e);
                                     node_pad.push(pad);
                                 }
+                            }
+                            if center && nodes.len() > before + 1 {
+                                // Topology control: enter the pad at the node(s) nearest its centre.
+                                let pos = board.pads[pad].pos;
+                                let d: Vec<f64> = nodes[before..]
+                                    .iter()
+                                    .map(|&e| {
+                                        let p = e as usize % g.plane();
+                                        g.pos(p % g.nx, p / g.nx).dist(pos)
+                                    })
+                                    .collect();
+                                let dmin = d.iter().copied().fold(f64::INFINITY, f64::min);
+                                let mut k = before;
+                                for (i, &di) in d.iter().enumerate() {
+                                    if di <= dmin + 1e-6 {
+                                        nodes[k] = nodes[before + i];
+                                        node_pad[k] = node_pad[before + i];
+                                        k += 1;
+                                    }
+                                }
+                                nodes.truncate(k);
+                                node_pad.truncate(k);
                             }
                         }
                         ItemKind::Track | ItemKind::Via => {
@@ -453,6 +525,21 @@ impl<'a> Router<'a> {
                     neck_rung.push(r);
                 }
             }
+            let root_group = topo.as_ref().filter(|r| !r.root.trim().is_empty()).and_then(|r| {
+                let want = r.root.trim();
+                let gi = groups.iter().position(|gr| gr.node_pad.iter().any(|&p| p != usize::MAX && board.pads[p].name == want));
+                if gi.is_none() {
+                    self.log.push(format!("net {name}: topology root pad {want} is not one of its pads; choosing the root automatically"));
+                }
+                gi
+            });
+            let (lf, pref) = settings.layer_factors(board, net);
+            if let Some(p) = pref {
+                pref_log.entry(p).or_default().push(name.to_string());
+            }
+            if let Some(r) = topo.as_ref().filter(|r| r.topology != Topology::Tree || r.max_stub > 0.0) {
+                topo_log.entry(format!("{}{}", r.topology.name(), if r.max_stub > 0.0 { format!(", max stub {} mm", r.max_stub) } else { String::new() })).or_default().push(name.to_string());
+            }
             self.tasks.push(Task {
                 net,
                 class,
@@ -471,10 +558,29 @@ impl<'a> Router<'a> {
                 offboard,
                 failed: unreachable,
                 committed: false,
+                fixed: false,
+                layer_fac: lf.iter().map(|&x| x as f32).collect(),
+                escape_vias: Vec::new(),
+                topology: topo.as_ref().map(|r| r.topology).unwrap_or_default(),
+                root_group,
+                max_stub: topo.as_ref().map(|r| r.max_stub).unwrap_or(0.0),
+                stage: 0,
+                partial: NetRoute::default(),
+                partial_failed: 0,
             });
         }
-        // Fan-outs first (they claim via sites next to pads), then short nets first.
-        self.tasks.sort_by(|a, b| b.plane.is_some().cmp(&a.plane.is_some()).then(a.hpwl.partial_cmp(&b.hpwl).unwrap()).then(a.net.cmp(&b.net)));
+        let names = |v: &Vec<String>| if v.len() <= 6 { v.join(", ") } else { format!("{} and {} more", v[..6].join(", "), v.len() - 6) };
+        for (desc, nets) in &pref_log {
+            self.log.push(format!("layer preference ({} nets: {}): {desc}", nets.len(), names(nets)));
+        }
+        for (desc, nets) in &topo_log {
+            self.log.push(format!("topology {desc}: {}", names(nets)));
+        }
+        // Fan-outs first (they claim via sites next to pads), then short nets first. A non-zero
+        // seed perturbs the order among nets of similar length (reproducibly).
+        let seed = settings.seed;
+        let key = |t: &Task| if seed == 0 { t.hpwl } else { t.hpwl * (1.0 + 0.35 * seed_jitter(seed, t.net)) };
+        self.tasks.sort_by(|a, b| b.plane.is_some().cmp(&a.plane.is_some()).then(key(a).partial_cmp(&key(b)).unwrap()).then(a.net.cmp(&b.net)));
         self.stats.nets_total = self.tasks.len();
     }
 
@@ -574,7 +680,7 @@ impl<'a> Router<'a> {
             // Start from the group nearest the centre: shorter trees and nicer topology.
             let cx = (bb.0 + bb.2) as f64 / 2.0;
             let cy = (bb.1 + bb.3) as f64 / 2.0;
-            let start = (0..t.groups.len())
+            let central = (0..t.groups.len())
                 .min_by(|&a, &b| {
                     let d = |i: usize| {
                         let b = t.groups[i].bb;
@@ -583,8 +689,103 @@ impl<'a> Router<'a> {
                     d(a).partial_cmp(&d(b)).unwrap()
                 })
                 .unwrap();
-            vec![JobSpec { win: grow(bb, t.margin), root: Root::Group(start), targets: (0..t.groups.len()).filter(|&i| i != start).collect() }]
+            let root = t.root_group.filter(|&r| r < t.groups.len());
+            let union = |a: usize, b: usize| {
+                let (p, q) = (t.groups[a].bb, t.groups[b].bb);
+                (p.0.min(q.0), p.1.min(q.1), p.2.max(q.2), p.3.max(q.3))
+            };
+            match t.topology {
+                Topology::Tree => {
+                    let start = root.unwrap_or(central);
+                    vec![JobSpec { win: grow(bb, t.margin), root: Root::Group(start), targets: (0..t.groups.len()).filter(|&i| i != start).collect() }]
+                }
+                // Star and daisy chain: one link (two-terminal job) per stage.
+                Topology::Star | Topology::DaisyChain => {
+                    let (a, b) = self.link(t, root.unwrap_or(central));
+                    vec![JobSpec { win: grow(union(a, b), t.margin), root: Root::Group(a), targets: vec![b] }]
+                }
+            }
         }
+    }
+
+    /// Star / daisy chain link of the task's current stage: (from group, to group).
+    fn link(&self, t: &Task, root: usize) -> (usize, usize) {
+        match t.topology {
+            Topology::DaisyChain => {
+                let order = chain_order(&t.groups, t.root_group.map(|_| root));
+                let k = t.stage.min(order.len() - 2);
+                (order[k], order[k + 1])
+            }
+            _ => {
+                // Spokes nearest the hub first.
+                let c = |i: usize| ((t.groups[i].bb.0 + t.groups[i].bb.2) as f64 / 2.0, (t.groups[i].bb.1 + t.groups[i].bb.3) as f64 / 2.0);
+                let h = c(root);
+                let mut spokes: Vec<usize> = (0..t.groups.len()).filter(|&i| i != root).collect();
+                spokes.sort_by(|&a, &b| {
+                    let d = |i: usize| (c(i).0 - h.0).abs() + (c(i).1 - h.1).abs();
+                    d(a).partial_cmp(&d(b)).unwrap().then(a.cmp(&b))
+                });
+                (root, spokes[t.stage.min(spokes.len() - 1)])
+            }
+        }
+    }
+
+    /// Number of links (stages) of a star / daisy chain task.
+    fn stages(t: &Task) -> usize {
+        match t.topology {
+            Topology::Star | Topology::DaisyChain if t.plane.is_none() => t.groups.len().saturating_sub(1).max(1),
+            _ => 1,
+        }
+    }
+
+    /// Window-local mask of nodes near the net's own earlier links (star / daisy chain), except
+    /// around the two pads the current link joins.
+    fn own_link_mask(&self, t: &Task, win: &Win, spec: &JobSpec) -> Option<Vec<bool>> {
+        if t.partial.nodes.is_empty() && t.partial.vias.is_empty() {
+            return None;
+        }
+        let g = &self.maps.grid;
+        let nc = self.settings.netclass(t.class);
+        let (w, h) = (win.w, win.h);
+        let plane = w * h;
+        let mut ends: Vec<usize> = spec.targets.clone();
+        if let Root::Group(r) = spec.root {
+            ends.push(r);
+        }
+        // The pads themselves (their copper's node range) are where links may share copper.
+        let zones: Vec<(usize, usize, usize, usize)> = ends
+            .iter()
+            .flat_map(|&i| t.groups[i].node_pad.iter().copied().filter(|&p| p != usize::MAX).collect::<Vec<_>>())
+            .filter_map(|p| g.range(&self.board.pads[p].bbox()))
+            .collect();
+        let in_zone = |x: usize, y: usize| zones.iter().any(|z| x >= z.0 && x <= z.2 && y >= z.1 && y <= z.3);
+        let td = disk(nc.track_width + 1e-3, g.pitch);
+        let vd = disk(nc.via_diameter / 2.0 + nc.track_width / 2.0 + 1e-3, g.pitch);
+        let mut m = vec![false; g.nl * plane];
+        let mut mark = |l: usize, x: usize, y: usize, d: &[(i32, i32)]| {
+            for &(dx, dy) in d {
+                let (xx, yy) = (x as i64 + dx as i64, y as i64 + dy as i64);
+                if xx < win.x0 as i64 || yy < win.y0 as i64 || xx >= (win.x0 + w) as i64 || yy >= (win.y0 + h) as i64 {
+                    continue;
+                }
+                let (xx, yy) = (xx as usize, yy as usize);
+                if !in_zone(xx, yy) {
+                    m[l * plane + (yy - win.y0) * w + (xx - win.x0)] = true;
+                }
+            }
+        };
+        for &e in &t.partial.nodes {
+            let e = e as usize;
+            let (l, p) = (e / g.plane(), e % g.plane());
+            mark(l, p % g.nx, p / g.nx, &td);
+        }
+        for &p in &t.partial.vias {
+            let p = p as usize;
+            for l in 0..g.nl {
+                mark(l, p % g.nx, p / g.nx, &vd);
+            }
+        }
+        Some(m)
     }
 
     fn full_grid(&self, w: &Win) -> bool {
@@ -592,7 +793,8 @@ impl<'a> Router<'a> {
     }
 
     /// Cost arrays for one job window.
-    fn build_job(&self, t: &Task, win: &Win, pres: f64, hard: bool) -> SearchJob {
+    fn build_job(&self, t: &Task, spec: &JobSpec, pres: f64, hard: bool) -> SearchJob {
+        let win = &spec.win;
         let s = self.settings;
         let g = &self.maps.grid;
         let nl = g.nl;
@@ -621,6 +823,9 @@ impl<'a> Router<'a> {
         let nmaps = &nmaps;
         let hist = &self.occ.hist;
         let routable = &self.maps.routable;
+        let lfac = &t.layer_fac;
+        let own = self.own_link_mask(t, win, spec);
+        let own = &own;
         let mut cell = vec![INF; nl * plane];
         cell.par_chunks_mut(w).enumerate().for_each(|(row, out)| {
             let l = row / h;
@@ -650,7 +855,10 @@ impl<'a> Router<'a> {
                 if !is_neck && !(cw == FREE || cw as u32 == net) {
                     base += comfort_cost;
                 }
-                let c = UNIT * base as f64 * (1.0 + pres * occ);
+                let mut c = UNIT * base as f64 * (1.0 + pres * occ) * lfac.get(l).copied().unwrap_or(1.0) as f64;
+                if own.as_ref().is_some_and(|m| m[row * w + lx]) {
+                    c *= OWN_LINK_PENALTY;
+                }
                 *o = (c.round() as u32).clamp(UNIT as u32, MAX_CELL_COST);
             }
         });
@@ -661,6 +869,9 @@ impl<'a> Router<'a> {
         let vin_pad = &self.maps.via_in_pad[vp];
         let allow_vip = s.allow_via_in_pad;
         let forbid = &t.forbid_vias;
+        let escape = &t.escape_vias;
+        // Escape vias are cheaper so a boxed-in pad takes the shortest way out.
+        let esc_unit = (via_unit * 0.5).max(bend as f64);
         let mut via = vec![INF; plane];
         via.par_chunks_mut(w).enumerate().for_each(|(ly, out)| {
             let y = win.y0 + ly;
@@ -669,13 +880,14 @@ impl<'a> Router<'a> {
                 if !forbid.is_empty() && forbid.binary_search(&(p as u32)).is_ok() {
                     continue;
                 }
+                let esc = !escape.is_empty() && escape.binary_search(&(p as u32)).is_ok();
                 let mut ok = true;
                 let mut occ = 0u16;
                 let mut hmax = 0f32;
                 for l in 0..nl {
                     let gi = l * g.plane() + p;
                     let ow = vowner[gi];
-                    if !(ow == FREE || ow as u32 == net) || (!allow_vip && vin_pad[gi] != 0) {
+                    if !(ow == FREE || ow as u32 == net) || (!allow_vip && !esc && vin_pad[gi] != 0) {
                         ok = false;
                         break;
                     }
@@ -685,7 +897,7 @@ impl<'a> Router<'a> {
                 if !ok || (hard && occ > 0) {
                     continue;
                 }
-                let c = via_unit * (1.0 + hmax as f64) * (1.0 + pres * occ as f64);
+                let c = if esc { esc_unit } else { via_unit } * (1.0 + hmax as f64) * (1.0 + pres * occ as f64);
                 *o = (c.round() as u32).clamp(bend, INF - 1);
             }
         });
@@ -787,6 +999,9 @@ impl<'a> Router<'a> {
         }
         let t = &mut self.tasks[ti];
         t.route = NetRoute::default();
+        t.stage = 0;
+        t.partial = NetRoute::default();
+        t.partial_failed = 0;
     }
 
     /// Trace probe that governs node `e` of task `t`: its neck rung's probe inside a neck region,
@@ -893,7 +1108,7 @@ impl<'a> Router<'a> {
         let this = &*self;
         let built: Vec<(usize, JobSpec, SearchJob)> = picked
             .par_iter()
-            .flat_map(|(ti, specs)| specs.par_iter().map(move |s| (*ti, s.clone(), this.build_job(&this.tasks[*ti], &s.win, pres, hard))))
+            .flat_map(|(ti, specs)| specs.par_iter().map(move |s| (*ti, s.clone(), this.build_job(&this.tasks[*ti], s, pres, hard))))
             .collect();
         let mut seeds_per: Vec<Vec<u32>> = Vec::new();
         for (ti, spec, job) in built {
@@ -1049,6 +1264,23 @@ impl<'a> Router<'a> {
                 route.vias.extend_from_slice(&lv.vias);
                 route.paths.extend(lv.paths.iter().cloned());
             }
+            if Self::stages(&self.tasks[ti]) > 1 {
+                // Star / daisy chain: keep this link, then route the next one.
+                let t = &mut self.tasks[ti];
+                t.partial.nodes.extend_from_slice(&route.nodes);
+                t.partial.edges.extend_from_slice(&route.edges);
+                t.partial.vias.extend_from_slice(&route.vias);
+                t.partial.paths.extend(route.paths);
+                t.partial_failed += failed;
+                if t.stage + 1 < Self::stages(t) {
+                    t.stage += 1;
+                    retry.push(ti);
+                    continue;
+                }
+                route = std::mem::take(&mut t.partial);
+                failed = std::mem::take(&mut t.partial_failed);
+                t.stage = 0;
+            }
             route.nodes.sort_unstable();
             route.nodes.dedup();
             route.edges.sort_unstable();
@@ -1193,16 +1425,48 @@ impl<'a> Router<'a> {
         }
     }
 
-    /// Run the full negotiated-congestion flow.
+    /// Run the full flow: direct plane fanout, negotiated congestion, then the automatic
+    /// pad-escape and topology (max stub) repair passes.
     pub fn route(&mut self, backend: &mut dyn Backend, cancel: &AtomicBool, progress: &mut dyn FnMut(Progress)) -> Result<()> {
         let t0 = Instant::now();
-        let s = self.settings;
         self.stats.backend = backend.name();
-        let all: Vec<usize> = (0..self.tasks.len()).collect();
+        self.direct_fanout(progress);
+        let all: Vec<usize> = (0..self.tasks.len()).filter(|&ti| !self.tasks[ti].fixed).collect();
+        self.negotiate(all, &[], "negotiation", self.settings.max_iterations, backend, cancel, progress, true)?;
+        if !cancel.load(Ordering::Relaxed) {
+            self.escape_pass(backend, cancel, progress)?;
+        }
+        if !cancel.load(Ordering::Relaxed) {
+            self.stub_pass(backend, cancel, progress)?;
+        }
+        self.stats.seconds = t0.elapsed().as_secs_f64();
+        Ok(())
+    }
+
+    /// Tasks currently in conflict (fixed fanouts are never ripped up, so never listed).
+    fn conflict_list(&self) -> Vec<usize> {
+        (0..self.tasks.len()).filter(|&ti| !self.tasks[ti].fixed && self.conflicted(ti)).collect()
+    }
+
+    /// PathFinder negotiation starting from `first` (later rounds reroute whatever conflicts),
+    /// then hard legalisation of leftovers with `priority` tasks first.
+    #[allow(clippy::too_many_arguments)]
+    fn negotiate(
+        &mut self,
+        first: Vec<usize>,
+        priority: &[usize],
+        label: &str,
+        max_iterations: u32,
+        backend: &mut dyn Backend,
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(Progress),
+        main: bool,
+    ) -> Result<()> {
+        let s = self.settings;
         let mut pres = s.pres_fac_init;
         let mut conflicts: Vec<usize> = Vec::new();
-        for it in 0..s.max_iterations.max(1) {
-            let todo: Vec<usize> = if it == 0 { all.clone() } else { conflicts.clone() };
+        for it in 0..max_iterations.max(1) {
+            let todo: Vec<usize> = if it == 0 { first.clone() } else { conflicts.clone() };
             if todo.is_empty() {
                 break;
             }
@@ -1210,15 +1474,19 @@ impl<'a> Router<'a> {
                 self.rip_up(ti);
             }
             self.run_tasks(todo, backend, pres, false, cancel)?;
-            self.stats.iterations = it + 1;
-            conflicts = (0..self.tasks.len()).filter(|&ti| self.conflicted(ti)).collect();
+            if main {
+                self.stats.iterations = it + 1;
+            } else {
+                self.stats.iterations += 1;
+            }
+            conflicts = self.conflict_list();
             progress(Progress {
-                phase: "negotiating".into(),
+                phase: if main { "negotiating".into() } else { label.to_string() },
                 iteration: it + 1,
-                max_iterations: s.max_iterations,
+                max_iterations,
                 nets_total: self.tasks.len(),
                 conflicts: conflicts.len(),
-                message: format!("iteration {}: {} nets in conflict", it + 1, conflicts.len()),
+                message: format!("{}iteration {}: {} nets in conflict", if main { String::new() } else { format!("{label}: ") }, it + 1, conflicts.len()),
                 preview: Some(self.preview()),
             });
             if conflicts.is_empty() || cancel.load(Ordering::Relaxed) {
@@ -1239,23 +1507,430 @@ impl<'a> Router<'a> {
         }
         if !conflicts.is_empty() {
             // Legalise: reroute the remaining conflicted nets against hard obstacles.
-            self.log.push(format!("{} nets still conflicting after negotiation; legalising", conflicts.len()));
+            self.log.push(format!("{} nets still conflicting after {label}; legalising", conflicts.len()));
             for &ti in &conflicts {
                 self.rip_up(ti);
             }
+            let mut order: Vec<usize> = conflicts.iter().copied().filter(|t| priority.contains(t)).collect();
+            order.extend(conflicts.iter().copied().filter(|t| !priority.contains(t)));
             if !cancel.load(Ordering::Relaxed) {
-                self.run_tasks(conflicts.clone(), backend, pres, true, cancel)?;
+                self.run_tasks(order, backend, pres, true, cancel)?;
             }
             // Anything still conflicting (only possible after cancel) is dropped.
             for ti in 0..self.tasks.len() {
-                if self.conflicted(ti) {
+                if !self.tasks[ti].fixed && self.conflicted(ti) {
                     self.rip_up(ti);
                     let t = &mut self.tasks[ti];
                     t.failed = t.static_failed + if t.plane.is_some() { t.groups.len() } else { t.groups.len().saturating_sub(1) };
                 }
             }
         }
-        self.stats.seconds = t0.elapsed().as_secs_f64();
+        Ok(())
+    }
+
+    fn total_failed(&self) -> usize {
+        self.tasks.iter().map(|t| t.failed).sum()
+    }
+
+    fn snapshot(&self) -> Vec<(NetRoute, usize, bool, Topology, Vec<u32>)> {
+        self.tasks.iter().map(|t| (t.route.clone(), t.failed, t.committed, t.topology, t.escape_vias.clone())).collect()
+    }
+
+    /// Put every (non-fixed) task back to a snapshot, congestion maps included.
+    fn restore(&mut self, snap: Vec<(NetRoute, usize, bool, Topology, Vec<u32>)>) {
+        for ti in 0..self.tasks.len() {
+            if !self.tasks[ti].fixed {
+                self.rip_up(ti);
+            }
+        }
+        for (ti, (route, failed, committed, topo, esc)) in snap.into_iter().enumerate() {
+            if self.tasks[ti].fixed {
+                continue;
+            }
+            let t = &mut self.tasks[ti];
+            t.route = route;
+            t.failed = failed;
+            t.topology = topo;
+            t.escape_vias = esc;
+            if committed {
+                self.stamp(ti, 1);
+            }
+        }
+    }
+
+    /// Plane nets: fan each pad out with the shortest direct stub to a via on the plane (a small
+    /// local search, no maze job), before any signal routing. These fanouts are fixed; pads where
+    /// none fits within `fanout_max_length` keep the regular search fanout.
+    fn direct_fanout(&mut self, progress: &mut dyn FnMut(Progress)) {
+        let s = self.settings;
+        if !s.direct_fanout || !self.tasks.iter().any(|t| t.plane.is_some()) {
+            return;
+        }
+        let g = self.maps.grid.clone();
+        let plane = g.plane();
+        let max_steps = (s.fanout_max_length.max(0.0) / g.pitch + 1e-9).floor() as usize;
+        let (mut n_ok, mut n_rest) = (0usize, 0usize);
+        for ti in 0..self.tasks.len() {
+            let Some(pl) = self.tasks[ti].plane else { continue };
+            if self.tasks[ti].fixed {
+                continue;
+            }
+            let groups = std::mem::take(&mut self.tasks[ti].groups);
+            let mut route = NetRoute::default();
+            let mut placed: Vec<u32> = Vec::new();
+            let (mut done, mut rest) = (Vec::new(), Vec::new());
+            for gr in groups {
+                match self.fanout_path(&self.tasks[ti], pl, &gr, max_steps, &placed) {
+                    Some(path) => {
+                        placed.push(path[0] % plane as u32);
+                        route.vias.push(path[0] % plane as u32);
+                        route.nodes.extend_from_slice(&path);
+                        for w in path.windows(2) {
+                            if w[0] / plane as u32 == w[1] / plane as u32 && w[0] != w[1] {
+                                route.edges.push((w[0].min(w[1]), w[0].max(w[1])));
+                            }
+                        }
+                        route.paths.push(path);
+                        done.push(gr);
+                    }
+                    None => rest.push(gr),
+                }
+            }
+            n_ok += done.len();
+            n_rest += rest.len();
+            self.tasks[ti].groups = rest;
+            if done.is_empty() {
+                continue;
+            }
+            route.nodes.sort_unstable();
+            route.nodes.dedup();
+            route.edges.sort_unstable();
+            route.edges.dedup();
+            route.vias.sort_unstable();
+            route.vias.dedup();
+            let t = &self.tasks[ti];
+            let ft = Task {
+                net: t.net,
+                class: t.class,
+                tp: t.tp,
+                vp: t.vp,
+                neck: t.neck.clone(),
+                neck_rung: t.neck_rung.clone(),
+                forbid_vias: vec![],
+                via_retries: 0,
+                groups: done,
+                plane: Some(pl),
+                margin: t.margin,
+                hpwl: 0.0,
+                route,
+                static_failed: 0,
+                offboard: 0,
+                failed: 0,
+                committed: false,
+                fixed: true,
+                layer_fac: t.layer_fac.clone(),
+                escape_vias: vec![],
+                topology: Topology::Tree,
+                root_group: None,
+                max_stub: 0.0,
+                stage: 0,
+                partial: NetRoute::default(),
+                partial_failed: 0,
+            };
+            self.tasks.push(ft);
+            let fi = self.tasks.len() - 1;
+            self.stamp(fi, 1);
+        }
+        // Plane tasks left with nothing to route (and nothing to report) go away.
+        self.tasks.retain(|t| t.fixed || t.plane.is_none() || !t.groups.is_empty() || t.static_failed > 0 || t.offboard > 0);
+        self.stats.direct_fanouts += n_ok;
+        let msg = format!("direct plane fanout: {n_ok} pad group(s) fanned out, {n_rest} left to the search fanout");
+        self.log.push(msg.clone());
+        progress(Progress { phase: "fanout".into(), iteration: 0, max_iterations: s.max_iterations, nets_total: self.tasks.len(), conflicts: 0, message: msg, preview: Some(self.preview()) });
+    }
+
+    /// Shortest legal stub (as global nodes: the via on the plane layer first, then the stub from
+    /// the via site back to a terminal node of `gr`) within `max_steps` grid steps, or None.
+    fn fanout_path(&self, t: &Task, pl: usize, gr: &Group, max_steps: usize, placed: &[u32]) -> Option<Vec<u32>> {
+        use std::cmp::Reverse;
+        use std::collections::BinaryHeap;
+        let s = self.settings;
+        let g = &self.maps.grid;
+        let plane = g.plane();
+        let net = t.net;
+        let spacing = self.via_spacing(t.class);
+        let gpos = |p: usize| g.pos(p % g.nx, p / g.nx);
+        let via_ok = |p: usize| -> bool {
+            if !self.maps.on_plane(pl, p) || t.forbid_vias.binary_search(&(p as u32)).is_ok() {
+                return false;
+            }
+            for l in 0..g.nl {
+                let gi = l * plane + p;
+                let ow = self.maps.owner[t.vp][gi];
+                if !(ow == FREE || ow as u32 == net) || (!s.allow_via_in_pad && self.maps.via_in_pad[t.vp][gi] != 0) || self.occ.count[t.vp][gi] != 0 {
+                    return false;
+                }
+            }
+            let q = gpos(p);
+            placed.iter().all(|&o| gpos(o as usize).dist(q) >= spacing - 1e-9)
+        };
+        let node_ok = |e: usize| -> bool {
+            let k = self.node_probe(t, e as u32);
+            let ow = self.maps.owner[k][e];
+            (ow == FREE || ow as u32 == net) && self.occ.count[k][e] == 0
+        };
+        let m = max_steps;
+        let x0 = gr.bb.0.saturating_sub(m);
+        let y0 = gr.bb.1.saturating_sub(m);
+        let x1 = (gr.bb.2 + m).min(g.nx - 1);
+        let y1 = (gr.bb.3 + m).min(g.ny - 1);
+        let (w, h) = (x1 - x0 + 1, y1 - y0 + 1);
+        let bend = ((UNIT * s.bend_cost).round() as u32).max(1);
+        let ww = ((16.0 * s.wrong_way_factor.max(1.0)).round() as u32).clamp(16, 1023);
+        let mut layers: Vec<usize> = gr.nodes.iter().map(|&e| e as usize / plane).collect();
+        layers.sort_unstable();
+        layers.dedup();
+        let mut best: Option<(u32, usize, Vec<u32>)> = None;
+        for l in layers {
+            if l == pl || !self.maps.routable[l] {
+                continue;
+            }
+            let dir = match s.layers.get(l).map(|c| c.dir).unwrap_or(LayerDir::Any) {
+                LayerDir::Horizontal => [16, ww],
+                LayerDir::Vertical => [ww, 16],
+                LayerDir::Any => [16, 16],
+            };
+            let n = w * h;
+            let mut dist = vec![u32::MAX; 2 * n];
+            let mut steps = vec![u16::MAX; 2 * n];
+            let mut prev = vec![u32::MAX; 2 * n];
+            let mut heap = BinaryHeap::new();
+            for &e in &gr.nodes {
+                let e = e as usize;
+                if e / plane != l || !node_ok(e) {
+                    continue;
+                }
+                let p = e % plane;
+                let (x, y) = (p % g.nx, p / g.nx);
+                let li = (y - y0) * w + (x - x0);
+                for o in 0..2 {
+                    if dist[o * n + li] != 0 {
+                        dist[o * n + li] = 0;
+                        steps[o * n + li] = 0;
+                        heap.push(Reverse((0u32, (o * n + li) as u32)));
+                    }
+                }
+            }
+            while let Some(Reverse((d, st))) = heap.pop() {
+                let st = st as usize;
+                if d > dist[st] {
+                    continue;
+                }
+                if best.as_ref().is_some_and(|b| d >= b.0) {
+                    break;
+                }
+                let (o, li) = (st / n, st % n);
+                let (lx, ly) = (li % w, li / w);
+                let p = (y0 + ly) * g.nx + x0 + lx;
+                let cur_steps = steps[st];
+                if via_ok(p) {
+                    // Reconstruct: via site back to the pad.
+                    let mut path = vec![(pl * plane + p) as u32];
+                    let mut cur = st;
+                    loop {
+                        let c = cur % n;
+                        let gp = (y0 + c / w) * g.nx + x0 + c % w;
+                        let node = (l * plane + gp) as u32;
+                        if path.last() != Some(&node) {
+                            path.push(node);
+                        }
+                        if prev[cur] == u32::MAX {
+                            break;
+                        }
+                        cur = prev[cur] as usize;
+                    }
+                    best = Some((d, p, path));
+                    break;
+                }
+                let mut relax = |ns: usize, nd: u32, nsteps: u16, heap: &mut BinaryHeap<Reverse<(u32, u32)>>| {
+                    if nd < dist[ns] {
+                        dist[ns] = nd;
+                        steps[ns] = nsteps;
+                        prev[ns] = st as u32;
+                        heap.push(Reverse((nd, ns as u32)));
+                    }
+                };
+                // Turn.
+                relax((1 - o) * n + li, d + bend, cur_steps, &mut heap);
+                // Step along the orientation.
+                if (cur_steps as usize) < m {
+                    let cand: [(i64, i64); 2] = if o == 0 { [(-1, 0), (1, 0)] } else { [(0, -1), (0, 1)] };
+                    for (dx, dy) in cand {
+                        let (nxl, nyl) = (lx as i64 + dx, ly as i64 + dy);
+                        if nxl < 0 || nyl < 0 || nxl >= w as i64 || nyl >= h as i64 {
+                            continue;
+                        }
+                        let nli = nyl as usize * w + nxl as usize;
+                        let e = l * plane + (y0 + nyl as usize) * g.nx + x0 + nxl as usize;
+                        if !node_ok(e) {
+                            continue;
+                        }
+                        relax(o * n + nli, d + UNIT as u32 * dir[o] / 16, cur_steps + 1, &mut heap);
+                    }
+                }
+            }
+        }
+        best.map(|b| b.2)
+    }
+
+    /// Via sites where task `ti` may place an escape via: within `escape_radius` of one of its
+    /// pads, statically legal for its via, and inside the pad only if `escape_via_in_pad`.
+    fn escape_sites(&self, ti: usize) -> Vec<u32> {
+        let s = self.settings;
+        let t = &self.tasks[ti];
+        let g = &self.maps.grid;
+        let plane = g.plane();
+        let mut pads: Vec<usize> = t.groups.iter().flat_map(|gr| gr.node_pad.iter().copied()).filter(|&p| p != usize::MAX).collect();
+        pads.sort_unstable();
+        pads.dedup();
+        let mut v = Vec::new();
+        for pad in pads {
+            let pd = &self.board.pads[pad];
+            let Some((x0, y0, x1, y1)) = g.range(&pd.bbox().expand(s.escape_radius.max(0.0))) else { continue };
+            for y in y0..=y1 {
+                for x in x0..=x1 {
+                    let p = y * g.nx + x;
+                    let q = g.pos(x, y);
+                    let d = pd.shapes.iter().map(|sh| sh.poly.dist(q)).fold(f64::INFINITY, f64::min);
+                    if d > s.escape_radius {
+                        continue;
+                    }
+                    let mut ok = true;
+                    let mut in_pad = false;
+                    for l in 0..g.nl {
+                        let gi = l * plane + p;
+                        let ow = self.maps.owner[t.vp][gi];
+                        if !(ow == FREE || ow as u32 == t.net) {
+                            ok = false;
+                            break;
+                        }
+                        in_pad |= self.maps.via_in_pad[t.vp][gi] != 0;
+                    }
+                    if ok && (!in_pad || s.escape_via_in_pad || s.allow_via_in_pad) {
+                        v.push(p as u32);
+                    }
+                }
+            }
+        }
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+
+    /// Automatic pad escape: nets left with unrouted connections get escape via sites next to
+    /// their pads and are re-routed first, with the nets around those pads ripped up and
+    /// re-negotiated after them. Kept only if fewer connections fail than before.
+    fn escape_pass(&mut self, backend: &mut dyn Backend, cancel: &AtomicBool, progress: &mut dyn FnMut(Progress)) -> Result<()> {
+        let s = self.settings;
+        if !s.auto_escape {
+            return Ok(());
+        }
+        let failing: Vec<usize> = (0..self.tasks.len()).filter(|&ti| !self.tasks[ti].fixed && self.tasks[ti].failed > self.tasks[ti].static_failed).collect();
+        if failing.is_empty() {
+            return Ok(());
+        }
+        let before = self.total_failed();
+        let snap = self.snapshot();
+        let mut sites = 0usize;
+        for &ti in &failing {
+            let e = self.escape_sites(ti);
+            sites += e.len();
+            self.tasks[ti].escape_vias = e;
+        }
+        let g = self.maps.grid.clone();
+        let plane = g.plane();
+        let r = (s.escape_radius.max(0.0) / g.pitch).ceil() as usize + 2 * self.max_reach + 4;
+        let zones: Vec<(usize, usize, usize, usize)> =
+            failing.iter().flat_map(|&ti| self.tasks[ti].groups.iter().map(|gr| (gr.bb.0.saturating_sub(r), gr.bb.1.saturating_sub(r), gr.bb.2 + r, gr.bb.3 + r))).collect();
+        let inside = |p: usize| {
+            let (y, x) = (p / g.nx, p % g.nx);
+            zones.iter().any(|z| x >= z.0 && x <= z.2 && y >= z.1 && y <= z.3)
+        };
+        let neigh: Vec<usize> = (0..self.tasks.len())
+            .filter(|&ti| {
+                let t = &self.tasks[ti];
+                !t.fixed && !failing.contains(&ti) && (t.route.nodes.iter().any(|&e| inside(e as usize % plane)) || t.route.vias.iter().any(|&p| inside(p as usize)))
+            })
+            .collect();
+        let names: Vec<&str> = failing.iter().map(|&ti| self.board.net_name(self.tasks[ti].net)).collect();
+        progress(Progress {
+            phase: "escape".into(),
+            iteration: 0,
+            max_iterations: s.max_iterations,
+            nets_total: self.tasks.len(),
+            conflicts: failing.len(),
+            message: format!("auto escape: {} net(s) with blocked pads ({}), {} escape via site(s), {} nearby net(s) re-routed", failing.len(), names.join(", "), sites, neigh.len()),
+            preview: None,
+        });
+        for &ti in failing.iter().chain(&neigh) {
+            self.rip_up(ti);
+        }
+        // The blocked nets first, against what is left, then everything around them.
+        self.run_tasks(failing.clone(), backend, s.pres_fac_init, true, cancel)?;
+        self.negotiate(neigh, &failing, "auto escape", (s.max_iterations / 4).max(8), backend, cancel, progress, false)?;
+        let after = self.total_failed();
+        if after >= before {
+            self.restore(snap);
+            self.log.push(format!("auto escape: no improvement for {} ({} -> {} failed connections); kept the original routes", names.join(", "), before, after));
+        } else {
+            let used: usize = failing.iter().map(|&ti| self.tasks[ti].route.vias.iter().filter(|p| self.tasks[ti].escape_vias.binary_search(p).is_ok()).count()).sum();
+            self.stats.escape_vias += used;
+            self.stats.escaped_connections += before - after;
+            self.log.push(format!("auto escape: recovered {} connection(s) of {} using {used} escape via(s)", before - after, names.join(", ")));
+        }
+        Ok(())
+    }
+
+    /// Longest stub of a task's current route (mm).
+    fn task_stub(&self, ti: usize) -> f64 {
+        let t = &self.tasks[ti];
+        let (segs, vias) = self.raw_geometry(t);
+        let vias: Vec<(P2, f64, usize, usize)> = vias.iter().map(|v| (v.pos, v.diameter / 2.0, v.from_layer, v.to_layer)).collect();
+        let mut pads: Vec<usize> = t.groups.iter().flat_map(|gr| gr.node_pad.iter().copied()).filter(|&p| p != usize::MAX).collect();
+        pads.sort_unstable();
+        pads.dedup();
+        crate::report::branch_stats(self.board, &segs, &vias, &pads).1
+    }
+
+    /// Topology control: tree nets whose longest stub exceeds their `max_stub` are re-routed as
+    /// daisy chains (kept only if no connection is lost).
+    fn stub_pass(&mut self, backend: &mut dyn Backend, cancel: &AtomicBool, progress: &mut dyn FnMut(Progress)) -> Result<()> {
+        let over: Vec<(usize, f64)> = (0..self.tasks.len())
+            .filter(|&ti| {
+                let t = &self.tasks[ti];
+                !t.fixed && t.plane.is_none() && t.topology == Topology::Tree && t.max_stub > 0.0 && t.groups.len() > 2 && t.committed
+            })
+            .map(|ti| (ti, self.task_stub(ti)))
+            .filter(|&(ti, st)| st > self.tasks[ti].max_stub + 1e-6)
+            .collect();
+        if over.is_empty() {
+            return Ok(());
+        }
+        let set: Vec<usize> = over.iter().map(|o| o.0).collect();
+        let before = self.total_failed();
+        let snap = self.snapshot();
+        for &ti in &set {
+            self.tasks[ti].topology = Topology::DaisyChain;
+        }
+        let s = self.settings;
+        self.negotiate(set.clone(), &set, "topology", (s.max_iterations / 4).max(8), backend, cancel, progress, false)?;
+        let names: Vec<String> = over.iter().map(|&(ti, st)| format!("{} ({st:.2} mm stub)", self.board.net_name(self.tasks[ti].net))).collect();
+        if self.total_failed() > before {
+            self.restore(snap);
+            self.log.push(format!("topology: could not re-route {} as daisy chain(s) without losing connections; kept the tree routes", names.join(", ")));
+        } else {
+            self.log.push(format!("topology: stub longer than max_stub, re-routed as daisy chain(s): {}", names.join(", ")));
+        }
         Ok(())
     }
 
@@ -1358,7 +2033,7 @@ impl<'a> Router<'a> {
     /// Final geometry with pad-centre stubs, merged runs and optional mitred corners.
     pub fn result(&mut self) -> RouteResult {
         let mut segs = Vec::new();
-        let mut vias = Vec::new();
+        let mut vias: Vec<ViaOut> = Vec::new();
         for t in &self.tasks {
             let (s, v) = self.raw_geometry(t);
             segs.extend(s);
@@ -1416,19 +2091,107 @@ impl<'a> Router<'a> {
             let index = Index::new(items, 2.0);
             segs = miter_corners(segs, &vias, &index, s, self.board);
         }
+        // Dead-end copper: routed leftovers, and (on request) unused existing escape vias/stubs.
+        let mut removed_ids = Vec::new();
+        if s.remove_dangling || (s.remove_unused_existing && s.keep_existing) {
+            let pls: Vec<(usize, NetId)> = self.maps.plane_net.iter().enumerate().filter_map(|(l, n)| n.map(|n| (l, n))).collect();
+            let planes: Vec<(usize, NetId, Vec<crate::geom::Polygon>)> = pls.iter().zip(plane_polys(self.board, &pls)).map(|(&(l, n), p)| (l, n, p)).collect();
+            let board = self.board;
+            let pr = crate::cleanup::prune(board, s, &segs, &vias, &planes, s.remove_dangling, s.remove_unused_existing && s.keep_existing, &|n| s.net_selected(board.net_name(n)));
+            if pr.new_removed > 0 {
+                self.log.push(format!("removed {} dangling routed segment(s)/via(s)", pr.new_removed));
+            }
+            if pr.existing_removed > 0 {
+                self.log.push(format!("removed {} unused existing track(s)/via(s) (e.g. escape vias the routes did not need)", pr.existing_removed));
+            }
+            self.stats.pruned_new = pr.new_removed;
+            self.stats.pruned_existing = pr.existing_removed;
+            segs = pr.segs;
+            vias = pr.vias;
+            removed_ids = pr.removed_ids;
+        }
         self.stats.vias = vias.len();
         self.stats.wirelength_mm = segs.iter().map(|s| s.a.dist(s.b)).sum();
         self.stats.connections_failed = self.tasks.iter().map(|t| t.failed).sum();
         self.stats.connections_offboard = self.tasks.iter().map(|t| t.offboard).sum();
-        self.stats.nets_complete = self.tasks.iter().filter(|t| t.failed == 0 && t.offboard == 0).count();
-        let incomplete_nets = self.tasks.iter().filter(|t| t.failed > 0).map(|t| self.board.net_name(t.net).to_string()).collect();
-        let offboard_nets = self.tasks.iter().filter(|t| t.failed == 0 && t.offboard > 0).map(|t| self.board.net_name(t.net).to_string()).collect();
+        // A plane net can have two tasks (direct fanout + search fanout): count per net.
+        let mut per_net: Vec<(NetId, usize, usize)> = Vec::new();
+        for t in &self.tasks {
+            match per_net.iter_mut().find(|e| e.0 == t.net) {
+                Some(e) => {
+                    e.1 += t.failed;
+                    e.2 += t.offboard;
+                }
+                None => per_net.push((t.net, t.failed, t.offboard)),
+            }
+        }
+        self.stats.nets_complete = per_net.iter().filter(|e| e.1 == 0 && e.2 == 0).count();
+        let incomplete_nets = per_net.iter().filter(|e| e.1 > 0).map(|e| self.board.net_name(e.0).to_string()).collect();
+        let offboard_nets = per_net.iter().filter(|e| e.1 == 0 && e.2 > 0).map(|e| self.board.net_name(e.0).to_string()).collect();
         let mut pads = self.offboard_pads.clone();
         pads.sort_unstable();
         pads.dedup();
         let offboard_pads = pads.iter().map(|&p| self.board.pads[p].name.clone()).collect();
-        RouteResult { segs, vias, stats: self.stats.clone(), incomplete_nets, offboard_pads, offboard_nets, rerouted_nets: vec![], removed_ids: vec![], log: self.log.clone() }
+        RouteResult {
+            segs,
+            vias,
+            stats: self.stats.clone(),
+            incomplete_nets,
+            offboard_pads,
+            offboard_nets,
+            rerouted_nets: vec![],
+            removed_ids,
+            log: self.log.clone(),
+            net_reports: vec![],
+            input_hash: String::new(),
+            output_hash: String::new(),
+            seed: self.settings.seed,
+        }
     }
+}
+
+/// Reproducible pseudo-random value in [-1, 1] for a seed and a net.
+fn seed_jitter(seed: u64, net: NetId) -> f64 {
+    let mut z = seed ^ (net as u64).wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    (z >> 11) as f64 / (1u64 << 53) as f64 * 2.0 - 1.0
+}
+
+/// Order of the pad groups along a daisy chain: from `start` (or, when none is given, the
+/// group farthest from the centroid, i.e. one end), nearest neighbour, then 2-opt.
+fn chain_order(groups: &[Group], start: Option<usize>) -> Vec<usize> {
+    let n = groups.len();
+    let c: Vec<(f64, f64)> = groups.iter().map(|g| ((g.bb.0 + g.bb.2) as f64 / 2.0, (g.bb.1 + g.bb.3) as f64 / 2.0)).collect();
+    let d = |a: usize, b: usize| (c[a].0 - c[b].0).abs() + (c[a].1 - c[b].1).abs();
+    let (mx, my) = (c.iter().map(|p| p.0).sum::<f64>() / n as f64, c.iter().map(|p| p.1).sum::<f64>() / n as f64);
+    let first = start.unwrap_or_else(|| (0..n).max_by(|&a, &b| ((c[a].0 - mx).abs() + (c[a].1 - my).abs()).partial_cmp(&((c[b].0 - mx).abs() + (c[b].1 - my).abs())).unwrap().then(b.cmp(&a))).unwrap_or(0));
+    let mut order = vec![first];
+    let mut left: Vec<usize> = (0..n).filter(|&i| i != first).collect();
+    while !left.is_empty() {
+        let last = *order.last().unwrap();
+        let (k, _) = left.iter().enumerate().min_by(|a, b| d(last, *a.1).partial_cmp(&d(last, *b.1)).unwrap().then(a.1.cmp(b.1))).unwrap();
+        order.push(left.remove(k));
+    }
+    // 2-opt on the open path (the first group stays first).
+    let mut improved = true;
+    let mut rounds = 0;
+    while improved && rounds < 50 {
+        improved = false;
+        rounds += 1;
+        for i in 1..n.saturating_sub(1) {
+            for j in i + 1..n {
+                let before = d(order[i - 1], order[i]) + if j + 1 < n { d(order[j], order[j + 1]) } else { 0.0 };
+                let after = d(order[i - 1], order[j]) + if j + 1 < n { d(order[i], order[j + 1]) } else { 0.0 };
+                if after + 1e-9 < before {
+                    order[i..=j].reverse();
+                    improved = true;
+                }
+            }
+        }
+    }
+    order
 }
 
 /// True when a track segment of `net` (half-width r) keeps clearance to everything else.
@@ -1750,6 +2513,7 @@ fn choose_pitch(board: &Board, settings: &Settings, log: &mut Vec<String>) -> Se
 /// Convenience: route a board start to finish.
 pub fn route_board(board: &Board, settings: &Settings, backend: &mut dyn Backend, cancel: &AtomicBool, progress: &mut dyn FnMut(Progress)) -> Result<RouteResult> {
     let original = board;
+    let in_hash = crate::report::input_hash(board, settings);
     let mut around: Vec<(P2, f64)> = Vec::new();
     let mut keep: Vec<NetId> = Vec::new();
     let mut pre_log = Vec::new();
@@ -1793,7 +2557,7 @@ pub fn route_board(board: &Board, settings: &Settings, backend: &mut dyn Backend
     });
     r.route(backend, cancel, progress)?;
     let mut res = r.result();
-    res.removed_ids = removed_ids.clone();
+    res.removed_ids = merge_ids(&removed_ids, &res.removed_ids);
     verify_connectivity(original, settings, &mut res);
     let mut log = res.log.clone();
     // A ripped net that did not complete would lose connections when its old copper is deleted:
@@ -1814,13 +2578,24 @@ pub fn route_board(board: &Board, settings: &Settings, backend: &mut dyn Backend
         res = r2.result();
         rerouted_nets = nets2;
         removed_ids = ids2;
-        res.removed_ids = removed_ids.clone();
+        res.removed_ids = merge_ids(&removed_ids, &res.removed_ids);
         verify_connectivity(original, settings, &mut res);
         log = res.log.clone();
     }
     res.log = log;
     res.rerouted_nets = rerouted_nets;
-    res.removed_ids = removed_ids;
+    let after = board_after(original, &res);
+    res.net_reports = crate::report::net_reports(&after, settings, &res.segs, &res.vias, &res.incomplete_nets);
+    res.input_hash = in_hash;
+    res.seed = settings.seed;
+    res.output_hash = crate::report::output_hash(&res.segs, &res.vias, &res.removed_ids);
     Ok(res)
+}
+
+fn merge_ids(a: &[String], b: &[String]) -> Vec<String> {
+    let mut v: Vec<String> = a.iter().chain(b).cloned().collect();
+    v.sort();
+    v.dedup();
+    v
 }
 

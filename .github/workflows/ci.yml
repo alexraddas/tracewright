@@ -45,3 +45,6 @@ jobs:
       - name: GPU info
         if: matrix.require_gpu != ''
         run: ./target/release/tracewright-cli gpu-info
+      - name: Tool script tests
+        if: runner.os == 'Linux'
+        run: python3 -m unittest discover -s tools/tests -v

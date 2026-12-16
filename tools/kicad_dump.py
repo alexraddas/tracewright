@@ -7,13 +7,52 @@ Runs with KiCad's bundled Python (it needs the SWIG `pcbnew` module):
 --strip drops existing tracks and vias so the whole board is routed from scratch.
 The plugin itself reads boards live over KiCad's IPC API; this tool exists so the router can
 be tested headlessly against real boards and checked with `kicad-cli pcb drc`.
-"""
-import json
-import sys
 
-import pcbnew
+On any failure it prints "kicad_dump.py: error: ..." to stderr, writes no output file and exits
+with a non-zero status (1 = error, 2 = bad arguments), so scripts can stop on it.
+"""
+import argparse
+import json
+import os
+import sys
+import traceback
+
+pcbnew = None  # imported in main(), so a missing module gives a clear error
 
 NM = 1e-6
+PROG = "kicad_dump.py"
+
+
+def fail(msg, code=1):
+    sys.stderr.write("%s: error: %s\n" % (PROG, msg))
+    sys.exit(code)
+
+
+def load_pcbnew():
+    global pcbnew
+    try:
+        import pcbnew as m
+    except ImportError as e:
+        fail("cannot import KiCad's pcbnew module (%s). Run this script with KiCad's bundled Python, "
+             "e.g. \"C:\\Program Files\\KiCad\\10.0\\bin\\python.exe\" on Windows or "
+             "/Applications/KiCad/KiCad.app/Contents/Frameworks/Python.framework/Versions/Current/bin/python3 on macOS" % e)
+    pcbnew = m
+    return m
+
+
+def write_json_atomic(path, data):
+    """Write JSON to `path` via a temporary file, so a failure never leaves a partial file."""
+    tmp = path + ".tmp"
+    try:
+        with open(tmp, "w") as f:
+            json.dump(data, f)
+        os.replace(tmp, path)
+    except OSError as e:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        fail("cannot write %s: %s" % (path, e))
 
 
 def pt(v):
@@ -31,11 +70,34 @@ def polys(ps):
     return out
 
 
-def main():
-    src, dst = sys.argv[1], sys.argv[2]
-    strip = "--strip" in sys.argv
-    b = pcbnew.LoadBoard(src)
+def parse_args(argv):
+    ap = argparse.ArgumentParser(prog=PROG, description="Dump a .kicad_pcb into Tracewright's board JSON.")
+    ap.add_argument("board", help="input .kicad_pcb")
+    ap.add_argument("out", help="output board JSON")
+    ap.add_argument("--strip", action="store_true", help="drop existing tracks and vias")
+    return ap.parse_args(argv)
+
+
+def main(argv=None):
+    args = parse_args(argv)
+    src, dst, strip = args.board, args.out, args.strip
+    if not os.path.isfile(src):
+        fail("%s: no such file" % src)
+    if not src.endswith(".kicad_pcb"):
+        fail("%s: expected a .kicad_pcb file" % src)
+    out_dir = os.path.dirname(os.path.abspath(dst))
+    if not os.path.isdir(out_dir):
+        fail("output directory %s does not exist" % out_dir)
+    load_pcbnew()
+    try:
+        b = pcbnew.LoadBoard(src)
+    except Exception as e:
+        fail("KiCad could not load %s: %s" % (src, e))
+    if b is None:
+        fail("KiCad could not load %s" % src)
     cu = list(b.GetEnabledLayers().CuStack())
+    if not cu:
+        fail("%s has no copper layers" % src)
     lidx = {l: i for i, l in enumerate(cu)}
     ds = b.GetDesignSettings()
     ns = ds.m_NetSettings
@@ -178,11 +240,20 @@ def main():
             "min_via_annular": ds.m_ViasMinAnnularWidth * NM,
         },
     }
-    with open(dst, "w") as f:
-        json.dump(board, f)
+    if not pads:
+        sys.stderr.write("%s: warning: %s has no pads\n" % (PROG, src))
+    write_json_atomic(dst, board)
     print("%s: %d layers, %d nets, %d pads, %d tracks, %d vias, %d keepouts, %d zones, %d copper graphics"
           % (dst, len(cu), len(nets), len(pads), len(tracks), len(vias), len(keepouts), len(zones), len(obstacles)))
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except KeyboardInterrupt:
+        fail("interrupted", 130)
+    except SystemExit:
+        raise
+    except Exception as e:  # anything KiCad throws: show it, and fail loudly
+        traceback.print_exc()
+        fail("%s: %s" % (type(e).__name__, e))

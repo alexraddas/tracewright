@@ -24,6 +24,84 @@ pub struct LayerCfg {
     /// net's pads are fanned out to it with vias instead of being routed with tracks.
     #[serde(default)]
     pub plane_net: Option<String>,
+    /// Cost multiplier for every track on this layer (1 = neutral; e.g. 2 makes the router use
+    /// this layer only when it saves a lot). Values below 1 are treated as 1.
+    #[serde(default = "one")]
+    pub cost: f64,
+}
+
+fn one() -> f64 {
+    1.0
+}
+
+/// Preferred routing layers for a set of nets (e.g. a clock class that should stay over its
+/// ground plane). Tracks of matching nets pay `penalty` times the normal cost on other layers.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct LayerPref {
+    /// Net class name pattern (glob, case-insensitive). Empty = any class.
+    pub netclass: String,
+    /// Net name pattern (glob). Empty = any net.
+    pub nets: String,
+    /// Preferred layers by name, e.g. ["F.Cu"].
+    pub layers: Vec<String>,
+    /// Also prefer the signal layers directly next to a plane of this net, e.g. "GND".
+    pub reference_plane: Option<String>,
+    /// Cost multiplier for tracks on the other layers (>= 1).
+    pub penalty: f64,
+}
+
+impl Default for LayerPref {
+    fn default() -> Self {
+        LayerPref { netclass: String::new(), nets: String::new(), layers: vec![], reference_plane: None, penalty: 4.0 }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Topology {
+    /// Steiner tree: each pad joins the nearest point of the copper routed so far.
+    #[default]
+    Tree,
+    /// Every pad gets its own branch from the root pad.
+    Star,
+    /// One chain through all pads, starting at the root pad (no branches).
+    DaisyChain,
+}
+
+impl Topology {
+    pub fn name(self) -> &'static str {
+        match self {
+            Topology::Tree => "tree",
+            Topology::Star => "star",
+            Topology::DaisyChain => "daisy_chain",
+        }
+    }
+}
+
+/// Topology control for multi-pad nets (clocks, resets, buses).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct TopologyRule {
+    /// Net name pattern (glob, case-insensitive).
+    pub nets: String,
+    /// Net class name pattern; empty = any class. Both patterns must match when both are set.
+    pub netclass: String,
+    pub topology: Topology,
+    /// Pad name of the driver / chain start / star hub, e.g. "U1.12". Empty = automatic.
+    pub root: String,
+    /// Longest allowed stub in mm (branch from the trunk to a pad); 0 = no limit. A tree net
+    /// that exceeds it is re-routed as a daisy chain from the root.
+    pub max_stub: f64,
+    /// Enter each pad at its centre node (when that node is legal) so branches never join a
+    /// pad off-centre.
+    pub center_entry: bool,
+}
+
+impl Default for TopologyRule {
+    fn default() -> Self {
+        TopologyRule { nets: String::new(), netclass: String::new(), topology: Topology::Tree, root: String::new(), max_stub: 0.0, center_entry: true }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -98,6 +176,31 @@ pub struct Settings {
     /// Route nets with overlapping search windows in the same GPU batch during negotiation
     /// (much higher GPU throughput; the final legalisation pass is always exact).
     pub parallel_nets: bool,
+    /// When a pad cannot be reached (boxed in by other pads or routes), retry its net with
+    /// escape vias next to the pad, ripping up nearby nets so the escape gets priority. Only
+    /// escape vias the final route actually uses are emitted.
+    pub auto_escape: bool,
+    /// How far (mm, from the pad edge) an escape via may sit.
+    pub escape_radius: f64,
+    /// Escape vias may also be placed inside the blocked pad itself (via-in-pad).
+    pub escape_via_in_pad: bool,
+    /// Remove routed copper that dead-ends (track ends touching nothing).
+    pub remove_dangling: bool,
+    /// Also delete existing vias/tracks of routed nets left dangling or unused after routing
+    /// (e.g. hand-placed escape vias the router did not need). Listed in `removed_ids`.
+    pub remove_unused_existing: bool,
+    /// Fan plane nets out with a short direct stub + via per pad (no maze search); pads where
+    /// no direct fanout fits fall back to the search.
+    pub direct_fanout: bool,
+    /// Longest direct fanout stub (mm, pad centre to via).
+    pub fanout_max_length: f64,
+    /// Preferred layers per net class / net pattern (first matching rule applies).
+    pub layer_prefs: Vec<LayerPref>,
+    /// Topology per net pattern (first matching rule applies; default: tree).
+    pub topology: Vec<TopologyRule>,
+    /// 0 = canonical net order. Any other value perturbs the order among similar nets to
+    /// explore alternative solutions; the same seed and input always give the same output.
+    pub seed: u64,
 }
 
 impl Default for Settings {
@@ -109,8 +212,8 @@ impl Default for Settings {
             hole_clearance: 0.25,
             hole_to_hole: 0.25,
             layers: vec![
-                LayerCfg { name: "F.Cu".into(), routable: true, dir: LayerDir::Horizontal, plane_net: None },
-                LayerCfg { name: "B.Cu".into(), routable: true, dir: LayerDir::Vertical, plane_net: None },
+                LayerCfg { name: "F.Cu".into(), routable: true, dir: LayerDir::Horizontal, plane_net: None, cost: 1.0 },
+                LayerCfg { name: "B.Cu".into(), routable: true, dir: LayerDir::Vertical, plane_net: None, cost: 1.0 },
             ],
             via_cost: 25.0,
             bend_cost: 3.0,
@@ -136,6 +239,16 @@ impl Default for Settings {
             min_neck_width: 0.0,
             force_reroute: false,
             parallel_nets: true,
+            auto_escape: true,
+            escape_radius: 1.0,
+            escape_via_in_pad: false,
+            remove_dangling: true,
+            remove_unused_existing: false,
+            direct_fanout: true,
+            fanout_max_length: 2.0,
+            layer_prefs: vec![],
+            topology: vec![],
+            seed: 0,
         }
     }
 }
@@ -169,6 +282,7 @@ impl Settings {
                 routable: true,
                 dir: if i % 2 == 0 { LayerDir::Horizontal } else { LayerDir::Vertical },
                 plane_net: None,
+                cost: 1.0,
             })
             .collect();
         // A copper zone covering most of the board on an inner layer is treated as a plane.
@@ -368,6 +482,138 @@ impl Settings {
     pub fn grid_offset(&self, board: &Board, pitch: f64) -> P2 {
         let pads: Vec<P2> = board.pads.iter().filter(|p| p.kind != PadKind::Npth && p.net != 0).map(|p| p.pos).collect();
         if pads.is_empty() { P2::default() } else { grid_alignment(&pads, pitch).0 }
+    }
+
+    /// Net class name of a net.
+    fn class_name<'b>(&'b self, board: &'b Board, net: crate::board::NetId) -> &'b str {
+        let ci = board.nets.get(net as usize).map(|n| n.netclass).unwrap_or(0);
+        board.netclasses.get(ci).map(|c| c.name.as_str()).unwrap_or_else(|| self.netclass(ci).name.as_str())
+    }
+
+    /// Per-layer track cost multipliers for a net (>= 1): the layer's own `cost`, times the
+    /// first matching `layer_prefs` rule's penalty on layers it does not prefer. The second value
+    /// describes the rule that applied (for the log, same text for every net it applies to).
+    pub fn layer_factors(&self, board: &Board, net: crate::board::NetId) -> (Vec<f64>, Option<String>) {
+        let nl = board.layers.len();
+        let mut f: Vec<f64> = (0..nl).map(|l| self.layers.get(l).map(|c| c.cost).filter(|c| c.is_finite()).unwrap_or(1.0).max(1.0)).collect();
+        let name = board.net_name(net);
+        let class = self.class_name(board, net);
+        let Some(rule) = self.layer_prefs.iter().find(|r| {
+            (r.netclass.trim().is_empty() || glob_match(&r.netclass, class)) && (r.nets.trim().is_empty() || glob_match(&r.nets, name))
+        }) else {
+            return (f, None);
+        };
+        let pref = self.preferred_layers(board, rule);
+        if pref.is_empty() {
+            return (f, Some(format!("ignored: no routable layer matches layers {:?} / reference plane {:?}", rule.layers, rule.reference_plane)));
+        }
+        let pen = if rule.penalty.is_finite() { rule.penalty.max(1.0) } else { 1.0 };
+        for (l, x) in f.iter_mut().enumerate() {
+            if !pref.contains(&l) {
+                *x *= pen;
+            }
+        }
+        let names: Vec<&str> = pref.iter().map(|&l| board.layers[l].as_str()).collect();
+        (f, Some(format!("prefer {} (x{pen} cost elsewhere)", names.join(", "))))
+    }
+
+    /// Routable layers a `LayerPref` rule prefers: named layers plus signal layers adjacent to a
+    /// plane of `reference_plane`'s net.
+    pub fn preferred_layers(&self, board: &Board, rule: &LayerPref) -> Vec<usize> {
+        let nl = board.layers.len();
+        let routable = |l: usize| self.layers.get(l).is_some_and(|c| c.routable && c.plane_net.is_none());
+        let mut v: Vec<usize> = (0..nl).filter(|&l| rule.layers.iter().any(|n| n.eq_ignore_ascii_case(&board.layers[l]))).filter(|&l| routable(l)).collect();
+        if let Some(rp) = rule.reference_plane.as_deref().filter(|s| !s.trim().is_empty()) {
+            for (pl, c) in self.layers.iter().enumerate().take(nl) {
+                if c.plane_net.as_deref().is_some_and(|n| glob_match(rp, n)) {
+                    for l in [pl.wrapping_sub(1), pl + 1] {
+                        if l < nl && routable(l) {
+                            v.push(l);
+                        }
+                    }
+                }
+            }
+        }
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+
+    /// Topology rule for a net (first match), if any.
+    pub fn topology_for(&self, board: &Board, net: crate::board::NetId) -> Option<&TopologyRule> {
+        let name = board.net_name(net);
+        let class = self.class_name(board, net);
+        self.topology.iter().find(|r| {
+            let by_net = !r.nets.trim().is_empty();
+            let by_class = !r.netclass.trim().is_empty();
+            (by_net || by_class) && (!by_net || glob_match(&r.nets, name)) && (!by_class || glob_match(&r.netclass, class))
+        })
+    }
+
+    /// Take net-class rules from the board (which carries the KiCad project's classes) instead
+    /// of the values saved in these settings, so the project file is the single source of truth.
+    /// Returns one message per class whose saved values differed.
+    pub fn adopt_board_netclasses(&mut self, board: &Board) -> Vec<String> {
+        let fresh = Settings::from_board(board);
+        let mut msgs = Vec::new();
+        for nc in &fresh.netclasses {
+            if let Some(old) = self.netclasses.iter().find(|x| x.name == nc.name).filter(|old| *old != nc) {
+                msgs.push(format!(
+                    "net class {}: using the project's values (clearance {} mm, track {} mm, via {}/{} mm) instead of the settings file's ({} / {} / {}/{})",
+                    nc.name, nc.clearance, nc.track_width, nc.via_diameter, nc.via_drill, old.clearance, old.track_width, old.via_diameter, old.via_drill
+                ));
+            }
+        }
+        self.netclasses = fresh.netclasses;
+        msgs
+    }
+
+    /// Problems in these settings for this board that would otherwise go unnoticed (unknown
+    /// layer or pad names, patterns that match no net).
+    pub fn check(&self, board: &Board) -> Vec<String> {
+        let mut w = Vec::new();
+        let any_net = |pat: &str| board.nets.iter().skip(1).any(|n| glob_match(pat, &n.name));
+        let any_class = |pat: &str| board.netclasses.iter().any(|c| glob_match(pat, &c.name));
+        for c in &self.layers {
+            if let Some(n) = c.plane_net.as_ref().filter(|n| board.net_by_name(n).is_none()) {
+                w.push(format!("layer {} is a plane for net {n}, which is not on the board", c.name));
+            }
+            if !c.cost.is_finite() || c.cost < 1.0 {
+                w.push(format!("layer {} cost {} is below 1; using 1", c.name, c.cost));
+            }
+        }
+        for p in self.skip_nets.iter().chain(&self.only_nets) {
+            if !any_net(p) {
+                w.push(format!("net pattern {p:?} (skip_nets/only_nets) matches no net"));
+            }
+        }
+        for r in &self.layer_prefs {
+            for name in &r.layers {
+                if !board.layers.iter().any(|l| l.eq_ignore_ascii_case(name)) {
+                    w.push(format!("layer_prefs: unknown layer {name:?} (board layers: {})", board.layers.join(", ")));
+                }
+            }
+            if !r.netclass.trim().is_empty() && !any_class(&r.netclass) {
+                w.push(format!("layer_prefs: net class pattern {:?} matches no class", r.netclass));
+            }
+            if !r.nets.trim().is_empty() && !any_net(&r.nets) {
+                w.push(format!("layer_prefs: net pattern {:?} matches no net", r.nets));
+            }
+            if r.layers.is_empty() && r.reference_plane.as_deref().is_none_or(|p| p.trim().is_empty()) {
+                w.push("layer_prefs: a rule names neither layers nor a reference plane".to_string());
+            }
+        }
+        for r in &self.topology {
+            if r.nets.trim().is_empty() && r.netclass.trim().is_empty() {
+                w.push("topology: a rule has neither a net nor a net class pattern; it is ignored".to_string());
+            } else if !r.nets.trim().is_empty() && !any_net(&r.nets) {
+                w.push(format!("topology: net pattern {:?} matches no net", r.nets));
+            }
+            if !r.root.trim().is_empty() && !board.pads.iter().any(|p| p.name == r.root.trim()) {
+                w.push(format!("topology: root pad {:?} is not on the board (pads are named like \"U1.12\")", r.root));
+            }
+        }
+        w
     }
 
     pub fn net_selected(&self, name: &str) -> bool {
