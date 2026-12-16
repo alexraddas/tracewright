@@ -96,10 +96,22 @@ class ApplyTests(Tmp):
         with open(self.out) as f:
             saved = json.load(f)
         kinds = [i["kind"] for i in saved["items"]]
-        self.assertEqual(kinds, ["track", "track", "via"], "old via removed, one track and one via added")
-        self.assertEqual(saved["items"][1]["set"]["NetCode"], [5], "net index mapped to the KiCad net code")
+        self.assertEqual(kinds, ["track", "track", "track", "via"], "old via removed, one track and one via added")
+        self.assertEqual(saved["items"][2]["set"]["NetCode"], [5], "net index mapped to the KiCad net code")
         self.assertIn("warning: 1 id(s) to remove are not on the board", err)
         self.assertIn("wrote", out)
+
+    def test_strip_keeps_locked_items(self):
+        code, out, err = run("kicad_apply.py", self.args() + ["--strip"], fake=True)
+        self.assertEqual(code, 0, err)
+        with open(self.out) as f:
+            ids = [i["id"] for i in json.load(f)["items"]]
+        self.assertEqual(ids[:1], ["locked-3"], "the locked track survives --strip, the others go")
+        self.assertIn("kept 1 locked", out)
+        code, out, err = run("kicad_apply.py", self.args() + ["--strip", "--strip-locked"], fake=True)
+        self.assertEqual(code, 0, err)
+        with open(self.out) as f:
+            self.assertNotIn("locked-3", [i["id"] for i in json.load(f)["items"]])
 
     def test_usage_error(self):
         code, _, err = run("kicad_apply.py", [self.pcb])
@@ -148,7 +160,59 @@ class ApplyTests(Tmp):
         self.assertIn("leaves 1 net(s) incomplete: A", err)
 
 
+FAKE_PY = """#!/usr/bin/env bash
+# Stands in for KiCad's Python: records the tool and its arguments, writes the dump.
+echo "$(basename "$1") ${@:2}" >> "$LOG"
+case "$1" in *kicad_dump.py) echo '{}' > "$3" ;; esac
+"""
+FAKE_CLI = """#!/usr/bin/env bash
+# Stands in for tracewright-cli: records its arguments, writes --out.
+echo "cli $*" >> "$LOG"
+while [ $# -gt 0 ]; do [ "$1" = --out ] && echo '{}' > "$2"; shift; done
+"""
+
+
 class PipelineScriptTests(Tmp):
+    def pipeline(self, *args):
+        log = os.path.join(self.d, "calls.log")
+        py, cli = self.path("py.sh", FAKE_PY), self.path("cli.sh", FAKE_CLI)
+        os.chmod(py, 0o755)
+        os.chmod(cli, 0o755)
+        env = dict(os.environ, KICAD_PYTHON=py, TRACEWRIGHT_CLI=cli, LOG=log)
+        p = subprocess.run(["bash", os.path.join(TOOLS, "route_board.sh")] + list(args), capture_output=True, text=True, env=env)
+        calls = open(log).read().splitlines() if os.path.exists(log) else []
+        return p, calls
+
+    def test_no_strip_by_default_and_options_pass_through(self):
+        p, calls = self.pipeline(self.pcb, self.out, "--seed", "3", "--strict")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(len(calls), 3, calls)
+        self.assertNotIn("--strip", calls[0])
+        self.assertNotIn("--strip", calls[2])
+        self.assertTrue(calls[1].endswith("--seed 3 --strict"), calls[1])
+        self.assertEqual(calls[1].count("--out"), 1, "the script passes one --out")
+
+    def test_strip_is_opt_in_and_reaches_dump_and_apply(self):
+        p, calls = self.pipeline("--strip-locked", self.pcb, self.out)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertTrue(calls[0].endswith("--strip --strip-locked"), calls[0])
+        self.assertTrue(calls[2].endswith("--strip --strip-locked"), calls[2])
+        p, _ = self.pipeline(self.pcb, self.out, "--strip")
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("goes before the board file names", p.stderr)
+
+    def test_out_is_the_users_result_file(self):
+        result = os.path.join(self.d, "keep", "result.json")
+        os.makedirs(os.path.dirname(result))
+        for form in (["--out", result], ["--out=" + result]):
+            p, calls = self.pipeline(self.pcb, self.out, *form)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertIn("--out " + result, calls[1])
+            self.assertEqual(calls[1].count("--out"), 1, calls[1])
+            self.assertIn(result, calls[2], "apply reads the same result")
+            self.assertTrue(os.path.exists(result), "the result is kept")
+            os.remove(os.path.join(self.d, "calls.log"))
+
     def test_shell_syntax_and_usage(self):
         script = os.path.join(TOOLS, "route_board.sh")
         self.assertEqual(subprocess.run(["bash", "-n", script]).returncode, 0)

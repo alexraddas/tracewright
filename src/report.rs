@@ -382,3 +382,18 @@ pub fn diff_results(a: &RouteResult, b: &RouteResult) -> String {
     }
     t
 }
+
+/// Nets left out of routing (`skip_nets` / `only_nets`) whose pads the board's copper does not
+/// join, with the number of separate pad groups. `board` is the board as it will be after
+/// applying. Such nets were not routed by request, but if their copper was stripped they end up
+/// with nothing, which the routing totals would not show.
+pub fn disconnected_unrouted_nets(board: &Board, settings: &Settings, segs: &[Seg], vias: &[ViaOut]) -> Vec<(String, usize)> {
+    let planes: Vec<(usize, NetId)> = settings.layers.iter().enumerate().filter_map(|(l, c)| c.plane_net.as_ref().and_then(|n| board.net_by_name(n)).map(|n| (l, n))).collect();
+    let mut v: Vec<(String, usize)> = crate::drc::unconnected_per_net(board, settings, segs, vias, &planes)
+        .into_iter()
+        .filter(|&(n, c)| c > 0 && !settings.net_selected(board.net_name(n)))
+        .map(|(n, c)| (board.net_name(n).to_string(), c + 1))
+        .collect();
+    v.sort();
+    v
+}

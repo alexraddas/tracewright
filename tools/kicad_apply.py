@@ -3,7 +3,8 @@
     "C:\\Program Files\\KiCad\\10.0\\bin\\python.exe" tools/kicad_apply.py board.kicad_pcb board.json result.json out.kicad_pcb [--strip]
 
 `board.json` is the dump the route was made from (for net codes and layer order).
---strip removes existing tracks/vias first (use when the dump was made with --strip).
+--strip removes existing unlocked tracks/vias first (use when the dump was made with --strip);
+locked ones stay, as kicad_dump.py --strip keeps them. --strip-locked removes those too.
 Without it, existing items listed in the result's `removed_ids` (force re-route, unused escape
 vias) are removed.
 
@@ -80,7 +81,8 @@ def parse_args(argv):
     ap.add_argument("board_json", help="board JSON the route was made from")
     ap.add_argument("result_json", help="tracewright-cli route result JSON")
     ap.add_argument("out", help="output .kicad_pcb (must differ from the input)")
-    ap.add_argument("--strip", action="store_true", help="remove all existing tracks and vias first")
+    ap.add_argument("--strip", action="store_true", help="remove existing unlocked tracks and vias first")
+    ap.add_argument("--strip-locked", action="store_true", help="with --strip, remove locked tracks and vias too")
     return ap.parse_args(argv)
 
 
@@ -107,7 +109,14 @@ def main(argv=None):
         fail("copper layers of %s (%s) differ from the board JSON's (%s): was the JSON dumped from another board?"
              % (src, ", ".join(names), ", ".join(info["layers"])))
     if strip:
-        for t in list(b.GetTracks()):
+        gone = [t for t in b.GetTracks() if args.strip_locked or not t.IsLocked()]
+        for t in gone:
+            b.Remove(t)
+        kept = len(b.GetTracks())
+        print("--strip removed %d track(s)/via(s)%s" % (len(gone), ", kept %d locked" % kept if kept else ""))
+        # Ids the result asks to delete (unused escape vias) among the locked ones that stayed.
+        gone_ids = set(res.get("removed_ids", []))
+        for t in [t for t in b.GetTracks() if t.m_Uuid.AsString() in gone_ids]:
             b.Remove(t)
     else:
         # Force re-route: drop the old copper of re-routed nets before adding the new routes.

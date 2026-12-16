@@ -4,7 +4,9 @@ Runs with KiCad's bundled Python (it needs the SWIG `pcbnew` module):
 
     "C:\\Program Files\\KiCad\\10.0\\bin\\python.exe" tools/kicad_dump.py board.kicad_pcb out.json [--strip]
 
---strip drops existing tracks and vias so the whole board is routed from scratch.
+--strip drops existing tracks and vias so the whole board is routed from scratch, except locked
+ones (hand routing you fixed in place), which stay as existing copper; --strip-locked drops those
+too. Nets you skip when routing keep no copper once stripped: strip only when every net is routed.
 The plugin itself reads boards live over KiCad's IPC API; this tool exists so the router can
 be tested headlessly against real boards and checked with `kicad-cli pcb drc`.
 
@@ -74,13 +76,14 @@ def parse_args(argv):
     ap = argparse.ArgumentParser(prog=PROG, description="Dump a .kicad_pcb into Tracewright's board JSON.")
     ap.add_argument("board", help="input .kicad_pcb")
     ap.add_argument("out", help="output board JSON")
-    ap.add_argument("--strip", action="store_true", help="drop existing tracks and vias")
+    ap.add_argument("--strip", action="store_true", help="drop existing unlocked tracks and vias")
+    ap.add_argument("--strip-locked", action="store_true", help="with --strip, drop locked tracks and vias too")
     return ap.parse_args(argv)
 
 
 def main(argv=None):
     args = parse_args(argv)
-    src, dst, strip = args.board, args.out, args.strip
+    src, dst, strip, strip_locked = args.board, args.out, args.strip, args.strip_locked
     if not os.path.isfile(src):
         fail("%s: no such file" % src)
     if not src.endswith(".kicad_pcb"):
@@ -164,16 +167,20 @@ def main(argv=None):
             })
 
     tracks, vias = [], []
-    if not strip:
-        for t in b.GetTracks():
-            if t.Type() == pcbnew.PCB_VIA_T:
-                top, bot = lidx.get(t.TopLayer(), 0), lidx.get(t.BottomLayer(), len(cu) - 1)
-                vias.append({"id": t.m_Uuid.AsString(), "net": net_index.get(t.GetNetCode(), 0), "pos": pt(t.GetPosition()),
-                             "diameter": t.GetWidth(pcbnew.F_Cu) * NM, "drill": t.GetDrillValue() * NM,
-                             "from_layer": min(top, bot), "to_layer": max(top, bot)})
-            elif t.Type() in (pcbnew.PCB_TRACE_T, pcbnew.PCB_ARC_T) and t.GetLayer() in lidx:
-                tracks.append({"id": t.m_Uuid.AsString(), "net": net_index.get(t.GetNetCode(), 0), "layer": lidx[t.GetLayer()],
-                               "a": pt(t.GetStart()), "b": pt(t.GetEnd()), "width": t.GetWidth() * NM})
+    kept_locked = 0
+    for t in b.GetTracks():
+        if strip:
+            if strip_locked or not t.IsLocked():
+                continue
+            kept_locked += 1
+        if t.Type() == pcbnew.PCB_VIA_T:
+            top, bot = lidx.get(t.TopLayer(), 0), lidx.get(t.BottomLayer(), len(cu) - 1)
+            vias.append({"id": t.m_Uuid.AsString(), "net": net_index.get(t.GetNetCode(), 0), "pos": pt(t.GetPosition()),
+                         "diameter": t.GetWidth(pcbnew.F_Cu) * NM, "drill": t.GetDrillValue() * NM,
+                         "from_layer": min(top, bot), "to_layer": max(top, bot)})
+        elif t.Type() in (pcbnew.PCB_TRACE_T, pcbnew.PCB_ARC_T) and t.GetLayer() in lidx:
+            tracks.append({"id": t.m_Uuid.AsString(), "net": net_index.get(t.GetNetCode(), 0), "layer": lidx[t.GetLayer()],
+                           "a": pt(t.GetStart()), "b": pt(t.GetEnd()), "width": t.GetWidth() * NM})
 
     keepouts, zones = [], []
     # Fill first so plane zones are exported as the copper that actually exists
@@ -242,6 +249,8 @@ def main(argv=None):
     }
     if not pads:
         sys.stderr.write("%s: warning: %s has no pads\n" % (PROG, src))
+    if kept_locked:
+        print("--strip kept %d locked track(s)/via(s)" % kept_locked)
     write_json_atomic(dst, board)
     print("%s: %d layers, %d nets, %d pads, %d tracks, %d vias, %d keepouts, %d zones, %d copper graphics"
           % (dst, len(cu), len(nets), len(pads), len(tracks), len(vias), len(keepouts), len(zones), len(obstacles)))

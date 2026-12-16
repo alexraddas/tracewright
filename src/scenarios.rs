@@ -671,3 +671,97 @@ fn settings_check_flags_mistakes() {
         assert!(w.contains(needle), "missing {needle:?} in:\n{w}");
     }
 }
+
+/// PR #7 feedback: a pre-placed stub from the pad *edge* to an escape via.
+fn edge_stub_escape(second_pad: (f64, f64)) -> (Board, NetId) {
+    let mut k = Kit::new(20.0, 10.0, &["F.Cu", "B.Cu"]);
+    let a = k.net("A");
+    k.smd("U1.1", a, 5.0, 5.0, 1.0, 1.0, F);
+    k.track("stub", a, F, (5.5, 5.0), (6.45, 5.0), 0.25);
+    k.via("esc", a, (6.45, 5.0), 0.6, 0.3);
+    k.smd("U2.1", a, second_pad.0, second_pad.1, 1.0, 1.0, F);
+    (k.finish(), a)
+}
+
+#[test]
+fn escape_via_that_joins_the_route_is_kept() {
+    // The route ends on the via: removing it would cut the stub (and pad) off the route.
+    let (b, _) = edge_stub_escape((15.0, 5.0));
+    let mut s = settings_for(&b);
+    s.remove_unused_existing = true;
+    let r = route(&b, &s);
+    assert!(!r.removed_ids.contains(&"esc".to_string()) || !r.segs.is_empty() && unconnected(&b, &s, &r).is_empty(), "{:?}", r.removed_ids);
+    assert_clean(&b, &s, &r);
+}
+
+#[test]
+fn stub_crossed_by_the_route_is_shortened_not_left_dangling() {
+    // A 2 mm stub goes up from the pad's top edge to an escape via. The second pad sits to the
+    // left at mid-stub height, so the route lands across the middle of the stub: the via is
+    // unused and the stub's top end would hang free. The via goes and the stub is cut back.
+    let mut k = Kit::new(14.0, 12.0, &["F.Cu", "B.Cu"]);
+    let a = k.net("A");
+    k.smd("U1.1", a, 7.0, 5.0, 1.0, 1.0, F);
+    k.track("stub", a, F, (7.0, 5.5), (7.0, 7.5), 0.25);
+    k.via("esc", a, (7.0, 7.5), 0.6, 0.3);
+    k.smd("U2.1", a, 2.0, 6.6, 1.0, 1.0, F);
+    let b = k.finish();
+    let mut s = settings_for(&b);
+    s.remove_unused_existing = true;
+    s.layers[1].routable = false; // keep the route on F.Cu, where the stub is
+    let r = route(&b, &s);
+    let log = r.log.join("\n");
+    assert!(r.removed_ids.contains(&"esc".to_string()), "{:?}\n{log}", r.removed_ids);
+    assert!(r.removed_ids.contains(&"stub".to_string()), "{:?}\n{log}", r.removed_ids);
+    assert!(r.log.iter().any(|l| l.starts_with("shortened 1 existing track")), "{log}");
+    // The replacement starts at the pad edge and stops where the route lands, short of the via.
+    let repl = net_segs(&r, a).find(|sg| (sg.a.x - 7.0).abs() < 1e-6 && (sg.a.y - 5.5).abs() < 0.01).expect("replacement segment");
+    assert!(repl.b.y < 7.5 - 0.2 && repl.b.y > 6.0, "{repl:?}");
+    assert_clean(&b, &s, &r);
+    let after = crate::router::board_after(&b, &r);
+    let again = prune(&after, &s, &r.segs, &r.vias, &[], true, true, &|_| true);
+    assert_eq!(again.existing_removed + again.new_removed + again.trimmed, 0, "pruning must reach a fixed point");
+}
+
+#[test]
+fn cleanup_never_cuts_copper_that_joins_two_items() {
+    // A via whose only contacts are two tracks on the same layer that end on it (and do not touch
+    // each other) joins them: it stays, though it touches one layer only.
+    let mut k = Kit::new(20.0, 10.0, &["F.Cu", "B.Cu"]);
+    let a = k.net("A");
+    k.smd("P1", a, 2.0, 5.0, 1.0, 1.0, 0);
+    k.smd("P2", a, 12.0, 5.0, 1.0, 1.0, 0);
+    k.track("t1", a, 0, (2.0, 5.0), (6.8, 5.0), 0.25);
+    k.via("v", a, (7.0, 5.0), 0.6, 0.3);
+    k.track("t2", a, 0, (7.2, 5.0), (12.0, 5.0), 0.25);
+    let b = k.finish();
+    let s = settings_for(&b);
+    let p = prune(&b, &s, &[], &[], &[], true, true, &|_| true);
+    assert!(p.removed_ids.is_empty() && p.trimmed == 0, "{:?}", p.removed_ids);
+}
+
+#[test]
+fn skipped_nets_without_copper_are_reported() {
+    // PR #7 feedback: a stripped board with skip_nets left the skipped nets with no copper while
+    // the totals said every routed net was complete.
+    let mut k = Kit::new(20.0, 10.0, &["F.Cu", "B.Cu"]);
+    let a = k.net("A");
+    let g = k.net("GND");
+    let p = k.net("+5V");
+    k.smd("A1", a, 2.0, 2.0, 1.0, 1.0, F);
+    k.smd("A2", a, 18.0, 2.0, 1.0, 1.0, F);
+    k.smd("G1", g, 2.0, 8.0, 1.0, 1.0, F);
+    k.smd("G2", g, 18.0, 8.0, 1.0, 1.0, F);
+    k.smd("P1", p, 2.0, 5.0, 1.0, 1.0, F);
+    k.smd("P2", p, 18.0, 5.0, 1.0, 1.0, F);
+    k.track("keep5v", p, F, (2.0, 5.0), (18.0, 5.0), 0.25); // +5V still has its copper
+    let b = k.finish();
+    let mut s = settings_for(&b);
+    s.skip_nets = vec!["GND".into(), "+5V".into()];
+    let r = route(&b, &s);
+    assert_eq!(r.stats.nets_complete, 1);
+    assert!(r.incomplete_nets.is_empty(), "skipped nets are not routing failures");
+    let after = crate::router::board_after(&b, &r);
+    let open = crate::report::disconnected_unrouted_nets(&after, &s, &r.segs, &r.vias);
+    assert_eq!(open, vec![("GND".to_string(), 2)]);
+}

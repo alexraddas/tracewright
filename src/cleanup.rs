@@ -1,6 +1,9 @@
 //! Removal of copper that does not connect anything: track runs that dead-end and vias that
-//! touch copper on at most one layer (e.g. escape vias that ended up unused). Removing such an
-//! item can never disconnect anything else, so pruning repeats until nothing changes.
+//! touch copper on at most one layer (e.g. escape vias that ended up unused). An item is only
+//! removed when everything it touches stays connected without it, so removing it can never
+//! disconnect anything; pruning repeats until nothing changes. Existing tracks whose end hangs
+//! free beyond the last point anything touches are shortened instead (replaced by a routed
+//! segment), so no track end is left dangling.
 
 use crate::board::NetId;
 use crate::drc::{Index, Item, ItemKind, Seg, ViaOut, collect_items};
@@ -19,6 +22,8 @@ pub struct Pruned {
     /// Number of routed segments and vias removed.
     pub new_removed: usize,
     pub existing_removed: usize,
+    /// Existing tracks replaced by a shorter routed segment (their dead-end part cut off).
+    pub trimmed: usize,
 }
 
 /// Prune dangling copper. `new_too` prunes routed segs/vias, `existing_too` prunes existing
@@ -68,9 +73,28 @@ pub fn prune(
             .filter(|&j| j != i && alive[j] && items[j].net == it.net && items[j].layers & it.layers != 0 && it.shape.shape_dist(&items[j].shape) <= TOUCH)
             .collect()
     };
+    // Everything `i` touches is connected without it: directly touching one another.
+    let joined_without = |c: &[usize]| -> bool {
+        if c.len() <= 1 {
+            return true;
+        }
+        let mut dsu = crate::drc::Dsu::new(c.len());
+        for x in 0..c.len() {
+            for y in x + 1..c.len() {
+                let (p, q) = (&items[c[x]], &items[c[y]]);
+                if p.layers & q.layers != 0 && p.shape.shape_dist(&q.shape) <= TOUCH {
+                    dsu.union(x, y);
+                }
+            }
+        }
+        (1..c.len()).all(|x| dsu.find(x) == dsu.find(0))
+    };
     let dead_end = |i: usize, alive: &[bool]| -> bool {
         let it = &items[i];
         let c = contacts(i, alive);
+        if !joined_without(&c) {
+            return false; // it is the only link between some of the copper it touches
+        }
         match &it.shape {
             Shape::Segment { a, b, r } => {
                 let (mut at_a, mut at_b) = (false, false);
@@ -117,7 +141,44 @@ pub fn prune(
             }
         }
     }
+    // Existing tracks that stay but hang free past their last contact: cut back to the copper.
+    let mut trims: Vec<(usize, Seg)> = Vec::new();
+    for i in 0..n {
+        let it = &items[i];
+        if !alive[i] || !removable[i] || it.kind != ItemKind::Track {
+            continue;
+        }
+        let Shape::Segment { a, b, r } = it.shape else { continue };
+        let len = a.dist(b);
+        if len < 1e-6 {
+            continue;
+        }
+        let c = contacts(i, &alive);
+        if c.is_empty() {
+            continue;
+        }
+        let steps = ((len / 0.005).ceil() as usize).clamp(8, 4000);
+        let at = |k: usize| a + (b - a) * (k as f64 / steps as f64);
+        let (mut lo, mut hi) = (usize::MAX, 0usize);
+        for &j in &c {
+            for k in 0..=steps {
+                if items[j].shape.shape_dist(&Shape::Circle { c: at(k), r }) <= TOUCH {
+                    lo = lo.min(k);
+                    hi = hi.max(k);
+                }
+            }
+        }
+        if lo == usize::MAX || (lo == 0 && hi == steps) || hi <= lo {
+            continue;
+        }
+        let t = &board.tracks[it.src];
+        trims.push((i, Seg { net: t.net, layer: t.layer, a: at(lo), b: at(hi), width: t.width }));
+    }
+    for (i, _) in &trims {
+        alive[*i] = false;
+    }
     let mut out = Pruned::default();
+    out.trimmed = trims.len();
     let mut keep_seg = vec![true; segs.len()];
     let mut keep_via = vec![true; vias.len()];
     for (i, it) in items.iter().enumerate() {
@@ -135,8 +196,9 @@ pub fn prune(
     out.segs = segs.iter().zip(&keep_seg).filter(|(_, k)| **k).map(|(s, _)| s.clone()).collect();
     out.vias = vias.iter().zip(&keep_via).filter(|(_, k)| **k).map(|(v, _)| v.clone()).collect();
     out.new_removed = (segs.len() - out.segs.len()) + (vias.len() - out.vias.len());
+    out.segs.extend(trims.into_iter().map(|(_, s)| s));
     out.removed_ids.sort();
     out.removed_ids.dedup();
-    out.existing_removed = out.removed_ids.len();
+    out.existing_removed = out.removed_ids.len() - out.trimmed;
     out
 }

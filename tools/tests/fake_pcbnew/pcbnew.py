@@ -34,6 +34,9 @@ class _Item:
     def __init__(self, board, kind, uid=""):
         self.kind, self.m_Uuid, self.d = kind, _Uuid(uid), {}
 
+    def IsLocked(self):
+        return self.m_Uuid.AsString().startswith("locked")
+
     def __getattr__(self, name):
         if name.startswith("Set"):
             return lambda *a: self.d.__setitem__(name[3:], [getattr(x, "__dict__", x) for x in a])
@@ -51,7 +54,7 @@ def PCB_VIA(board):
 class _Board:
     def __init__(self, path):
         self.path = path
-        self.items = [_Item(self, "track", "old-1"), _Item(self, "via", "old-2")]
+        self.items = [_Item(self, "track", "old-1"), _Item(self, "via", "old-2"), _Item(self, "track", "locked-3")]
 
     def GetEnabledLayers(self):
         return _LayerSet()

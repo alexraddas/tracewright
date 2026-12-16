@@ -48,10 +48,15 @@ See [Headless routing](#headless-routing) for the full workflow.
 
 ## Headless routing
 
-`tools/route_board.sh board.kicad_pcb routed.kicad_pcb [route options]` runs dump → route →
-apply and stops at the first failing step. Every step prints its errors to stderr and exits
+`tools/route_board.sh [--strip | --strip-locked] board.kicad_pcb routed.kicad_pcb [route options]`
+runs dump → route → apply and stops at the first failing step. Existing tracks and vias are kept
+as fixed copper unless `--strip` is given; `--strip` removes the unlocked ones (locked hand
+routing stays) and `--strip-locked` removes everything. Do not strip when some nets are left out
+of routing (`skip_nets`, `only_nets`): their copper would be gone. The CLI warns about such nets
+when their pads end up unconnected, and `--strict` makes that an error. Route options are passed
+through; `--out FILE` keeps the route result in `FILE` (by default it is a temporary file). Every step prints its errors to stderr and exits
 non-zero (`kicad_dump.py` / `kicad_apply.py`: 1 = error, 2 = bad arguments; the CLI: 1 = error,
-2 = `--strict` and something is left unrouted or fails DRC), so do not redirect stderr to
+2 = `--strict` and something is left unrouted, fails DRC, or a skipped net is unconnected), so do not redirect stderr to
 `/dev/null`. `kicad_apply.py` checks that the result belongs to the board (net and layer
 indices, layer names) before writing anything, and never leaves a half-written file.
 
@@ -69,10 +74,10 @@ reported as warnings. A settings file only needs the keys it changes; see
 | `auto_escape` | `true` | When a pad cannot be reached, its net is retried with escape vias next to the pad (within `escape_radius`, 1 mm), the nets around it ripped up and re-routed after it. Kept only if fewer connections fail; only escape vias the routes use are emitted. |
 | `escape_via_in_pad` | `false` | Escape vias may sit inside the blocked pad itself (CLI: `--escape-via-in-pad`). Via-in-pad stays off for every other pad. |
 | `remove_dangling` | `true` | Routed copper that dead-ends is removed, so no dangling-track DRC warnings. |
-| `remove_unused_existing` | `false` | Existing vias that connect only one layer and existing tracks that dead-end (e.g. hand-placed escape vias the routes did not need, and their stubs) are deleted when applying (CLI: `--remove-unused-existing`). |
+| `remove_unused_existing` | `false` | Existing vias that connect only one layer and existing tracks that dead-end (e.g. hand-placed escape vias the routes did not need, and their stubs) are deleted when applying, and an existing track whose end hangs free past the last copper it touches is replaced by a shortened one (CLI: `--remove-unused-existing`). Nothing is removed that joins two pieces of copper. |
 | `direct_fanout` | `true` | Plane nets (a layer with `plane_net`) are fanned out with the shortest legal stub + via per pad (≤ `fanout_max_length`, 2 mm) before signal routing; only pads with no room use the maze-search fanout. Do not put plane nets in `skip_nets`. |
 | `layers[].cost` | `1` | Cost multiplier for every track on that layer. |
-| `layer_prefs` | `[]` | Per net class (`netclass` glob) and/or net (`nets` glob): preferred `layers` and/or `reference_plane` (the signal layers next to that net's plane); other layers cost `penalty` (4) times more. E.g. `{"netclass": "Clock", "reference_plane": "GND"}` keeps clocks over ground. |
+| `layer_prefs` | `[]` | Per net class (`netclass` glob) and/or net (`nets` glob): preferred `layers` and/or `reference_plane` (the signal layers next to that net's plane); other layers cost `penalty` (4) times more. E.g. `{"netclass": "Clock", "reference_plane": "GND"}` keeps clocks over ground. Packing a large class onto fewer layers makes negotiation work harder: on a dense board expect up to 2–3x the routing time; a lower `penalty` (e.g. 2) trades some of the preference for speed. |
 | `topology` | `[]` | Per net (`nets` glob) and/or net class: `"tree"` (Steiner, default), `"star"` (each load its own branch from the root) or `"daisy_chain"` (one chain, no branches); `root` pad (e.g. `"U1.12"`), `max_stub` mm (a tree whose longest stub is longer is re-routed as a daisy chain), `center_entry` (default true: pads are entered at their centre). |
 | `seed` | `0` | 0 = canonical net order; other values explore alternative solutions. The same input and seed always give the same output (CLI: `--seed N`). |
 

@@ -2104,8 +2104,11 @@ impl<'a> Router<'a> {
             if pr.existing_removed > 0 {
                 self.log.push(format!("removed {} unused existing track(s)/via(s) (e.g. escape vias the routes did not need)", pr.existing_removed));
             }
+            if pr.trimmed > 0 {
+                self.log.push(format!("shortened {} existing track(s) whose end hung free (replaced by a shorter routed segment)", pr.trimmed));
+            }
             self.stats.pruned_new = pr.new_removed;
-            self.stats.pruned_existing = pr.existing_removed;
+            self.stats.pruned_existing = pr.existing_removed + pr.trimmed;
             segs = pr.segs;
             vias = pr.vias;
             removed_ids = pr.removed_ids;

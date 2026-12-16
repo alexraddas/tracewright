@@ -66,7 +66,8 @@ enum Cmd {
         /// Compare with an earlier result.json and print what changed.
         #[arg(long)]
         compare: Option<PathBuf>,
-        /// Exit with status 2 if any connection is left unrouted or DRC finds a violation.
+        /// Exit with status 2 if any connection is left unrouted, DRC finds a violation, or a net
+        /// left out of routing (skip_nets / only_nets) is not connected.
         #[arg(long)]
         strict: bool,
     },
@@ -289,11 +290,28 @@ fn main() -> Result<()> {
                 std::fs::write(&p, tracewright::render::svg(&b, &res.segs, &res.vias)).with_context(|| format!("cannot write {}", p.display()))?;
             }
             eprintln!("fingerprints: input {}, output {} (seed {})", res.input_hash, res.output_hash, res.seed);
+            // Nets that were not routed (skip_nets / only_nets) but are not connected either, e.g.
+            // because the dump was made with --strip.
+            let open = tracewright::report::disconnected_unrouted_nets(&b, &s, &res.segs, &res.vias);
+            if !open.is_empty() {
+                let list: Vec<String> = open.iter().take(10).map(|(n, g)| format!("{n} ({g} pad groups)")).collect();
+                eprintln!(
+                    "warning: {} net(s) left out of routing are not connected: {}{} (was the board dumped with --strip? stripping removes their copper)",
+                    open.len(),
+                    list.join(", "),
+                    if open.len() > 10 { ", ..." } else { "" }
+                );
+            }
             if let Some(prev) = prev {
                 eprint!("compared with {}:\n{}", compare.as_ref().unwrap().display(), tracewright::report::diff_results(&prev, &res));
             }
-            if strict && (!res.incomplete_nets.is_empty() || !viol.is_empty()) {
-                eprintln!("error: {} incomplete net(s), {} DRC violation(s) (--strict)", res.incomplete_nets.len(), viol.len());
+            if strict && (!res.incomplete_nets.is_empty() || !viol.is_empty() || !open.is_empty()) {
+                eprintln!(
+                    "error: {} incomplete net(s), {} DRC violation(s), {} unconnected skipped net(s) (--strict)",
+                    res.incomplete_nets.len(),
+                    viol.len(),
+                    open.len()
+                );
                 std::process::exit(2);
             }
         }
