@@ -801,3 +801,38 @@ fn skipped_plane_nets_joined_through_their_zones_are_connected() {
     let after2 = crate::router::board_after(&b2, &r2);
     assert!(crate::report::disconnected_unrouted_nets(&after2, &s, &r2.segs, &r2.vias).is_empty());
 }
+
+#[test]
+fn thermal_relief_pads_join_their_plane_through_the_spokes() {
+    // PR #7 retest: through-hole pads on a skipped plane net, joined to the inner plane by thermal
+    // reliefs. KiCad's fill leaves a gap around each pad, so the pad centre is outside the fill and
+    // only the spokes reach the pad's edge. Those pads are connected, not separate groups.
+    let mut k = Kit::new(20.0, 12.0, &["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"]);
+    let g = k.net("GND");
+    let xs = [5.0, 10.0, 15.0];
+    for (i, x) in xs.iter().enumerate() {
+        k.pth(&format!("G{i}"), g, *x, 6.0, 1.6, 1.0);
+    }
+    let mut b = k.finish();
+    let bb = b.bbox();
+    let sq = |x0: f64, y0: f64, x1: f64, y1: f64| vec![P2::new(x0, y0), P2::new(x1, y0), P2::new(x1, y1), P2::new(x0, y1)];
+    // The fill: the whole layer with a relief gap (2 mm square) around every pad.
+    let mut fill = crate::geom::Polygon::rect(P2::new(bb.min.x + 0.5, bb.min.y + 0.5), P2::new(bb.max.x - 0.5, bb.max.y - 0.5));
+    fill.holes = xs.iter().map(|x| sq(x - 1.0, 5.0, x + 1.0, 7.0)).collect();
+    b.zones.push(crate::board::Zone { net: g, layers: vec![1], poly: fill, name: "GND fill".into() });
+    // Spokes for G0 and G2 only: from the fill into the pad's edge (pad edge at y = 5.2).
+    for x in [xs[0], xs[2]] {
+        b.zones.push(crate::board::Zone { net: g, layers: vec![1], poly: crate::geom::Polygon::new(sq(x - 0.2, 4.9, x + 0.2, 5.3)), name: "spoke".into() });
+    }
+    let mut s = settings_for(&b);
+    s.skip_nets = vec!["GND".into()];
+    for l in &mut s.layers {
+        l.plane_net = None;
+        l.routable = true;
+    }
+    let r = route(&b, &s);
+    let after = crate::router::board_after(&b, &r);
+    let open = crate::report::disconnected_unrouted_nets(&after, &s, &r.segs, &r.vias);
+    // G0 and G2 reach the plane through their spokes; G1 has a gap and no spoke.
+    assert_eq!(open, vec![("GND".to_string(), 2, true)]);
+}
